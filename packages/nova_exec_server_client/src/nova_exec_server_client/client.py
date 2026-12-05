@@ -534,6 +534,7 @@ class ExecutorClient:
         self.process = ProcessManager(
             _ProcessStartGatedTransport(self._pool, self._process_start_gate),
             control=self._control,
+            environment_info=self.environment_info,
         )
         # 写流能力门（fileWriteStreaming）与环境元数据缓存同源：initialize 捎带
         # 即填充、旧服务端惰性拉取（对位 codex e7798c9944 的 environment_info()）

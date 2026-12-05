@@ -51,11 +51,6 @@ use crate::protocol::FsWriteBlockParams;
 use crate::protocol::FsWriteBlockResponse;
 use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
-use crate::protocol::FsWriteStreamChunkNotification;
-use crate::protocol::FsWriteStreamDoneParams;
-use crate::protocol::FsWriteStreamDoneResponse;
-use crate::protocol::FsWriteStreamParams;
-use crate::protocol::FsWriteStreamResponse;
 use crate::protocol::HTTP_REQUEST_METHOD;
 use crate::protocol::HttpRequestParams;
 use crate::protocol::InitializeParams;
@@ -110,8 +105,7 @@ impl ExecServerHandler {
             active_body_stream_ids: Mutex::new(HashSet::new()),
             background_task_shutdown: CancellationToken::new(),
             background_tasks: TaskTracker::new(),
-            file_system: FileSystemHandler::new(runtime_paths.clone())
-                .with_notifications(notifications),
+            file_system: FileSystemHandler::new(runtime_paths.clone()),
             runtime_paths,
             http_client: RouteAwareHttpClient::new(http_client_factory),
             initialize_requested: AtomicBool::new(false),
@@ -352,14 +346,6 @@ impl ExecServerHandler {
         self.file_system.write_block(params).await
     }
 
-    pub(crate) async fn fs_read_stream(
-        &self,
-        params: crate::protocol::FsReadStreamParams,
-    ) -> Result<crate::protocol::FsReadStreamResponse, JSONRPCErrorError> {
-        self.require_initialized_for("filesystem")?;
-        self.file_system.read_stream(params).await
-    }
-
     pub(crate) async fn fs_close(
         &self,
         params: FsCloseParams,
@@ -374,41 +360,6 @@ impl ExecServerHandler {
     ) -> Result<FsWriteFileResponse, JSONRPCErrorError> {
         self.require_initialized_for("filesystem")?;
         self.file_system.write_file(params).await
-    }
-
-    pub(crate) async fn fs_write_stream(
-        &self,
-        params: FsWriteStreamParams,
-    ) -> Result<FsWriteStreamResponse, JSONRPCErrorError> {
-        self.require_initialized_for("filesystem")?;
-        self.file_system.write_stream(params).await
-    }
-
-    pub(crate) async fn fs_write_stream_chunk(
-        &self,
-        params: FsWriteStreamChunkNotification,
-    ) -> Result<(), String> {
-        if let Err(err) = self.require_initialized_for("filesystem") {
-            // 通知无回执：初始化前的 chunk 只告警忽略，不让协议错误关闭连接。
-            // 作用边界：本函数只对"到达 handler"的 chunk 恒成功；params 反序列化
-            // 失败（如非法 base64）在 router decode 阶段即返回 Err，由 dispatcher
-            // 关闭连接（与 INITIALIZED 通知同纪律：通知路由 Err 即 ConnectionClosed），
-            // 不经此处。
-            tracing::warn!(
-                "ignoring fs/writeStream/chunk before initialize: {}",
-                err.message
-            );
-            return Ok(());
-        }
-        self.file_system.write_stream_chunk(params).await
-    }
-
-    pub(crate) async fn fs_write_stream_done(
-        &self,
-        params: FsWriteStreamDoneParams,
-    ) -> Result<FsWriteStreamDoneResponse, JSONRPCErrorError> {
-        self.require_initialized_for("filesystem")?;
-        self.file_system.write_stream_done(params).await
     }
 
     pub(crate) async fn fs_create_directory(

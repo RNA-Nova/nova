@@ -95,7 +95,7 @@ env={"NOVA_EXEC_SERVER_HARNESS_TOKEN": ...})`，因而现有 `[[environments]]`
 大文件流式传输（`read_stream` / `write_stream`）默认与其他调用共享同一连接。传 `connections=2` 让数据面方法走独立的第二条连接，不阻塞控制面（LLM 工具调用）：
 
 ```python
-# 两条 WS 连接：fs/readStream、fs/writeStream* 走数据面，其余走控制面
+# 两条 WS 连接：fs/open、fs/readBlock、fs/writeBlock、fs/close 走数据面，其余走控制面
 async with ExecutorClient("ws://localhost:8080", token="t", connections=2) as client:
     ...
 
@@ -229,8 +229,8 @@ await manager.close_all()
 ## 断线重连与会话恢复
 
 默认开启：连接意外断开后，SDK 按 `ReconnectStrategy` 自动重连并在 `initialize`
-携带 `resumeSessionId` 恢复会话——进程表/输出缓冲/流式句柄随服务端会话存活
-（服务端保留窗 30s），恢复期间调用挂起等待、恢复成功后透明续用。
+携带 `resumeSessionId` 恢复会话——进程表/输出缓冲随服务端会话存活（保留窗 30s）；
+fs 句柄是连接级状态，重连后须重新打开。恢复期间调用挂起等待、恢复成功后透明续用。
 
 ```python
 from nova_exec_server_client import ExecutorClient, ReconnectStrategy
@@ -287,28 +287,29 @@ await handle.terminate()
 exit_code = await handle.wait()
 ```
 
+执行端返回 `prependPathDirs` 时，`process/start` 会按声明顺序去重并前置到
+PATH；file URI 按执行端平台转换为原生路径，调用方显式传入的其他环境变量不变。
+
 ### 文件系统
 
 ```python
 # 小文件读取
 content = await client.fs.read_file("file:///tmp/test.txt")
 
-# 大文件流式读取（done 收尾校验：服务端报错/字节收不齐都会抛 FileSystemError；
-# 消费过慢触发背压断流同样报错，不静默截断）
+# 大文件流式读取（fs/open + fs/readBlock 客户端拉取；正常结束先等待 close）
 async for chunk in client.fs.read_stream("file:///tmp/large.log"):
     process(chunk)
 
 # 写入文件
 await client.fs.write_file("file:///tmp/test.txt", b"content")
 
-# 大文件流式写入（分片推，服务端按 seq 严格序落盘，返回总字节数）
+# 大文件流式写入（fs/open(replace) + fs/writeBlock 逐块确认）
 total = await client.fs.write_stream(
     "file:///tmp/large.bin",
     chunk_source,          # 同步/异步字节迭代器，自动按 block_size 切块
     block_size=256 * 1024,
 )
-# 中断不产生可见文件：本地异常自动中止（服务端删除半截文件），
-# 服务端错误（乱序/超限/写盘失败）在收尾时以 FileSystemError 抛出
+# 写块失败立即中止并 best-effort close；已确认落盘的部分保留
 
 # 列出目录
 entries = await client.fs.read_dir("file:///tmp")

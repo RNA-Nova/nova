@@ -179,8 +179,7 @@ impl RpcNotificationSender {
     /// （须给响应等控制面消息保留的格数）则放弃发送并返回 `false`，
     /// 保证通知再密集也饿不死控制面响应。
     ///
-    /// 仅用于真正可丢的通知；fs/readStream 的 chunk/done 推送刻意继续使用
-    /// 阻塞 `notify`（数据完整性优先，丢不得）。当前消费者：托管网络代理的
+    /// 仅用于真正可丢的通知。当前消费者：托管网络代理的
     /// `network/policyDecision` 审计通知（丢失只影响审计完整性，不影响裁决本身）。
     pub(crate) fn try_notify<P: Serialize>(&self, method: &str, params: &P) -> bool {
         let Ok(permit) = self.outgoing_tx.try_reserve() else {

@@ -29,8 +29,8 @@ from pydantic import (
 
 #: 客户端协议版本（与服务端 InitializeResponse.protocol_version 做 major 匹配；
 #: 跟随服务端 crates/exec-server-protocol/src/lib.rs::PROTOCOL_VERSION）
-#: v1.13 = FileSystemSandboxContext 补可选 sandboxOverride（对位 codex 622e9e3696）
-PROTOCOL_VERSION = "1.13"
+#: v2.0 = 删除 Nova 自有推送流，统一 codex 拉式块接口
+PROTOCOL_VERSION = "2.0"
 
 INITIALIZE = "initialize"
 INITIALIZED = "initialized"
@@ -52,12 +52,6 @@ FS_OPEN = "fs/open"
 FS_READ_BLOCK = "fs/readBlock"
 FS_WRITE_BLOCK = "fs/writeBlock"
 FS_CLOSE = "fs/close"
-FS_READ_STREAM = "fs/readStream"
-FS_READ_STREAM_CHUNK = "fs/readStream/chunk"
-FS_READ_STREAM_DONE = "fs/readStream/done"
-FS_WRITE_STREAM = "fs/writeStream"
-FS_WRITE_STREAM_CHUNK = "fs/writeStream/chunk"
-FS_WRITE_STREAM_DONE = "fs/writeStream/done"
 FS_WRITE_FILE = "fs/writeFile"
 FS_CREATE_DIRECTORY = "fs/createDirectory"
 FS_GET_METADATA = "fs/getMetadata"
@@ -66,11 +60,6 @@ FS_READ_DIRECTORY = "fs/readDirectory"
 FS_WALK = "fs/walk"
 FS_REMOVE = "fs/remove"
 FS_COPY = "fs/copy"
-
-#: 流式写入单块解码后字节上限（对齐服务端 file_handle.rs 的
-#: MAX_WRITE_STREAM_CHUNK_BYTES——v1.12 起随写流收编句柄族迁入；
-#: 超限时服务端把流转入失败终态并在 done 报错）
-MAX_WRITE_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 # =============================================================================
@@ -602,121 +591,6 @@ class FsWriteBlockResponse(BaseModel):
     """成功响应即确认请求块的全部字节已落盘（对位 RS `FsWriteBlockResponse`）"""
 
     model_config = ConfigDict(populate_by_name=True)
-
-
-class FsReadStreamParams(BaseModel):
-    """fs/readStream 请求（打开服务端分片推送的读取流）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    path: str
-    offset: int = 0
-    len: int | None = None
-    block_size: int | None = Field(default=None, alias="blockSize")
-    sandbox: FileSystemSandboxContext | None = None
-
-
-class FsReadStreamResponse(BaseModel):
-    """fs/readStream 响应（读取句柄与可选总字节数）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    total_size: int | None = Field(default=None, alias="totalSize")
-
-
-class FsReadStreamChunkNotification(BaseModel):
-    """fs/readStream/chunk 通知（有序字节块与结束标记）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    seq: int
-    chunk: bytes
-    eof: bool
-
-    @field_validator("chunk", mode="before")
-    @classmethod
-    def decode_chunk(cls, v: Any) -> bytes:
-        if isinstance(v, str):
-            return base64.b64decode(v, validate=True)
-        return v
-
-    @field_serializer("chunk")
-    def encode_chunk(self, v: bytes) -> str:
-        return base64.b64encode(v).decode()
-
-
-class FsReadStreamDoneNotification(BaseModel):
-    """fs/readStream/done 通知（总读取字节数与可选错误）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    total_bytes: int = Field(..., alias="totalBytes")
-    error: str | None = None
-
-
-# ---------------------------------------------------------------------------
-# fs/writeStream（流式写入——readStream 的方向反转：客户端分片推，服务端顺序落盘）
-# ---------------------------------------------------------------------------
-
-
-class FsWriteStreamParams(BaseModel):
-    """流式写入开句柄请求（缺省打开即创建/截断，与 fs/writeFile 语义一致）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    path: str
-    #: 断点续传起点（v1.12）：Some(n) = 不截断、从 n 续写（n 不得超当前文件
-    #: 长度——不许隔洞写；文件不存在时 n>0 拒绝）；None = 创建/截断
-    offset: int | None = None
-    sandbox: FileSystemSandboxContext | None = None
-
-
-class FsWriteStreamResponse(BaseModel):
-    """fs/writeStream 响应（服务端接受的写入句柄 id）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-
-
-class FsWriteStreamChunkNotification(BaseModel):
-    """流式写入数据块（客户端 → 服务端通知，无回执）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    #: 从 0 开始的连续序号，服务端严格按序落盘（乱序记为流终态错误，
-    #: 由随后的 done 回报——v1.12 起失败/中止不再删半成品）
-    seq: int
-    chunk: bytes
-    #: 标记最后一个数据块；流仍须以 fs/writeStream/done 请求收尾确认
-    eof: bool = False
-
-    @field_validator("chunk", mode="before")
-    @classmethod
-    def decode_chunk(cls, v: Any) -> bytes:
-        if isinstance(v, str):
-            return base64.b64decode(v, validate=True)
-        return v
-
-    @field_serializer("chunk")
-    def serialize_chunk(self, v: bytes) -> str:
-        """线上为 base64 字符串（Rust ByteChunk 透明序列化）"""
-        return base64.b64encode(v).decode()
-
-
-class FsWriteStreamDoneParams(BaseModel):
-    """fs/writeStream/done 请求（结束分片推送并请求最终确认）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-
-
-class FsWriteStreamDoneResponse(BaseModel):
-    """fs/writeStream/done 响应（确认句柄与实际落盘字节数）。"""
-
-    model_config = ConfigDict(populate_by_name=True)
-    handle_id: str = Field(..., alias="handleId")
-    #: 实际落盘的总字节数
-    total_bytes: int = Field(..., alias="totalBytes")
 
 
 class FsWriteFileParams(BaseModel):

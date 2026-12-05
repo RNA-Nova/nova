@@ -8,10 +8,8 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::protocol::FsOpenMode;
 
-/// 开门模式（nova 内部件）：线上 fs/open 的 `FsOpenMode`（read|replace）之外
-/// 补 `Resume`（不截断写打开）——fs/writeStream 的 offset 续传与 fs helper
-/// IPC（nova 自有协议，见 fs_helper.rs `FS_HELPER_IPC_PROTOCOL_VERSION`）共用
-/// 此形态；serde 形状供 helper IPC 使用。
+/// 开门模式（内部与 fs helper IPC 共用）：与线上 fs/open 的
+/// `FsOpenMode`（read|replace）一致；serde 形状供 helper IPC 使用。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum OpenMode {
@@ -19,8 +17,6 @@ pub(crate) enum OpenMode {
     #[default]
     Read,
     Replace,
-    /// 不截断写打开（write+create，无 truncate）——断点续传从既有内容尾部续写
-    Resume,
 }
 
 impl From<FsOpenMode> for OpenMode {
@@ -41,8 +37,7 @@ pub(crate) async fn open(path: &Path, mode: OpenMode) -> io::Result<tokio::fs::F
 }
 
 /// Opens a regular file without blocking on Unix FIFOs or impersonating Windows pipe servers.
-/// （对位 codex `open_sync(path, mode)`：Replace 时 write+create+truncate；
-/// nova 补 Resume：write+create 不截断——断点续传形态）
+/// （对位 codex `open_sync(path, mode)`：Replace 时 write+create+truncate）
 pub(crate) fn open_sync(path: &Path, mode: OpenMode) -> io::Result<std::fs::File> {
     reject_named_pipe(path)?;
     let mut options = std::fs::OpenOptions::new();
@@ -52,9 +47,6 @@ pub(crate) fn open_sync(path: &Path, mode: OpenMode) -> io::Result<std::fs::File
         }
         OpenMode::Replace => {
             options.write(true).create(true).truncate(true);
-        }
-        OpenMode::Resume => {
-            options.write(true).create(true);
         }
     }
     configure_open(&mut options);

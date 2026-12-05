@@ -59,7 +59,7 @@ impl SandboxedFileSystem {
             .map_err(map_sandbox_error)
     }
 
-    /// 沙箱化开门（fs/open、fs/readStream 与 fs/writeStream 共用）：一次性
+    /// 沙箱化开门（fs/open 共用）：一次性
     /// helper 在平台沙箱内按 `mode` open 目标文件后把 fd/handle 传回 executor
     /// （Unix 经 SCM_RIGHTS、Windows 经句柄复制，见 [`crate::sandboxed_file_open`]），
     /// executor 自持句柄读/写文件——开门在沙箱内发生即执法（helper 的沙箱命令
@@ -339,7 +339,7 @@ impl ExecutorFileSystem for SandboxedFileSystem {
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         // 对位 codex `SandboxedFileSystem::read_file_stream`（origin/main）：
         // 沙箱开门把 fd/handle 传回本进程，executor 自持句柄流式读——进程内
-        // 流抽象与 RPC 层 fs/readStream 共用同一开门通道。
+        // 打开后的句柄由客户端经 readBlock 逐块拉取。
         Box::pin(async move {
             let file = self.open_file(path, OpenMode::Read, sandbox).await?;
             Ok(FileSystemReadStream::new(ReaderStream::with_capacity(

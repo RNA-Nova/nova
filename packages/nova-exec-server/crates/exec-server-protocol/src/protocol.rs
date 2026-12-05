@@ -35,13 +35,7 @@ pub const FS_READ_BLOCK_METHOD: &str = "fs/readBlock";
 /// 对位 codex `FS_WRITE_BLOCK_METHOD`（v1.9 起服务端落地）。
 pub const FS_WRITE_BLOCK_METHOD: &str = "fs/writeBlock";
 pub const FS_CLOSE_METHOD: &str = "fs/close";
-pub const FS_READ_STREAM_METHOD: &str = "fs/readStream";
-pub const FS_READ_STREAM_CHUNK_METHOD: &str = "fs/readStream/chunk";
-pub const FS_READ_STREAM_DONE_METHOD: &str = "fs/readStream/done";
 pub const FS_WRITE_FILE_METHOD: &str = "fs/writeFile";
-pub const FS_WRITE_STREAM_METHOD: &str = "fs/writeStream";
-pub const FS_WRITE_STREAM_CHUNK_METHOD: &str = "fs/writeStream/chunk";
-pub const FS_WRITE_STREAM_DONE_METHOD: &str = "fs/writeStream/done";
 pub const FS_CREATE_DIRECTORY_METHOD: &str = "fs/createDirectory";
 pub const FS_GET_METADATA_METHOD: &str = "fs/getMetadata";
 pub const FS_CANONICALIZE_METHOD: &str = "fs/canonicalize";
@@ -246,7 +240,7 @@ impl EnvironmentInfo {
             // 线上缺省：版本由服务端启动时按自身 crate 版本覆盖（见 exec-server
             // server::local_environment_info）；未经覆盖的值保持 0.0.0
             executor_version: unknown_executor_version(),
-            // nova 尚无 build-stamp 基建（git commit + target 哈希），如实缺省
+            // 未盖戳构建 providerId 缺省；盖戳构建由 server/build_identity.rs 覆盖
             provider_id: None,
             cwd: cwd.and_then(|cwd| PathUri::from_host_native_path(cwd).ok()),
             // 家目录经 `~` 展开取绝对路径（底层即 absolute-path crate 的 home 解析，
@@ -266,10 +260,9 @@ impl EnvironmentInfo {
                 // environmentConfig/read 已恢复（v1.4 nova 语义：executor 代读
                 // 本机 user/project 配置层回传，不合并不裁决）——能力位如实宣告 true
                 environment_config_read: true,
-                // fs 流式通道可随单装配沙箱执行（readStream 经沙箱开门取 fd、
-                // writeStream 同姿态开门写——按下发权限档执法）——
-                // 如实宣告 true（v1.6 补回 codex 原约束位；端点存在不配位，
-                // readStream/writeStream 端点位随本版撤除）
+                // fs/open 的读/写句柄可随单装配沙箱执行（helper 在沙箱内开门并
+                // 传回 fd/handle，按下发权限档执法）——如实宣告 true；v2.0 删除
+                // 自有推送端点后，该位继续描述 open/readBlock/writeBlock 底层能力
                 sandboxed_file_streaming: true,
                 // fs/open 的 replace 模式与 fs/writeBlock 已落地（v1.9，对位 codex
                 // c39bfa4c8f：显式 offset 定位写，单块 ≤1MiB，沙箱写权限档执法）——
@@ -710,142 +703,6 @@ pub struct FsCloseParams {
 #[serde(rename_all = "camelCase")]
 pub struct FsCloseResponse {}
 
-/// 流式读取文件请求
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsReadStreamParams {
-    /// 流式读取句柄 ID，由客户端分配
-    pub handle_id: String,
-    /// 文件路径
-    pub path: PathUri,
-    /// 起始偏移量，默认 0
-    #[serde(default)]
-    pub offset: u64,
-    /// 总读取长度，None 表示读到文件末尾
-    #[serde(default)]
-    pub len: Option<u64>,
-    /// 每块大小，默认 256KB
-    #[serde(default)]
-    pub block_size: Option<usize>,
-    /// Sandbox 策略
-    #[serde(default)]
-    pub sandbox: Option<FileSystemSandboxContext>,
-}
-
-/// fs/readStream 的线上请求（nova 自有通道；按 841b5490b2 同一纪律携带
-/// 沙箱策略 cwd 可省略，executor 入口解析回退自身 cwd）。
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WireFsReadStreamParams {
-    handle_id: String,
-    path: PathUri,
-    #[serde(default)]
-    offset: u64,
-    #[serde(default)]
-    len: Option<u64>,
-    #[serde(default)]
-    block_size: Option<usize>,
-    #[serde(default)]
-    sandbox: Option<WireFileSystemSandboxContext>,
-}
-
-/// 流式读取文件响应
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsReadStreamResponse {
-    pub handle_id: String,
-    /// 文件总大小（如果已知）
-    #[serde(default)]
-    pub total_size: Option<u64>,
-}
-
-/// 流式读取数据块通知
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsReadStreamChunkNotification {
-    pub handle_id: String,
-    pub seq: u64,
-    pub chunk: ByteChunk,
-    pub eof: bool,
-}
-
-/// 流式读取完成通知
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsReadStreamDoneNotification {
-    pub handle_id: String,
-    pub total_bytes: u64,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// 流式写入文件请求（readStream 的方向反转：客户端分片推，服务端顺序落盘）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsWriteStreamParams {
-    /// 流式写入句柄 ID，由客户端分配
-    pub handle_id: String,
-    /// 文件路径（缺省打开即创建/截断，与 fs/writeFile 语义一致）
-    pub path: PathUri,
-    /// 断点续传起点（v1.12，nova 自有通道）：Some(n) = 不截断、从 n 续写
-    /// （边界：n 不得超当前文件长度——不许隔洞写；文件不存在时 n>0 拒绝）；
-    /// None = 创建/截断（现状语义）
-    #[serde(default)]
-    pub offset: Option<u64>,
-    /// Sandbox 策略
-    #[serde(default)]
-    pub sandbox: Option<FileSystemSandboxContext>,
-}
-
-/// fs/writeStream 的线上请求（nova 自有通道；沙箱策略 cwd 可省略，executor
-/// 入口解析回退自身 cwd）。
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WireFsWriteStreamParams {
-    handle_id: String,
-    path: PathUri,
-    #[serde(default)]
-    offset: Option<u64>,
-    #[serde(default)]
-    sandbox: Option<WireFileSystemSandboxContext>,
-}
-
-/// 流式写入文件响应
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsWriteStreamResponse {
-    pub handle_id: String,
-}
-
-/// 流式写入数据块通知（客户端 → 服务端）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsWriteStreamChunkNotification {
-    pub handle_id: String,
-    /// 从 0 开始的连续序号，服务端严格按序落盘
-    pub seq: u64,
-    pub chunk: ByteChunk,
-    /// 标记最后一个数据块；流仍须以 `fs/writeStream/done` 请求收尾确认
-    #[serde(default)]
-    pub eof: bool,
-}
-
-/// 流式写入完成请求（客户端发 eof 收尾，服务端确认成功/失败）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsWriteStreamDoneParams {
-    pub handle_id: String,
-}
-
-/// 流式写入完成响应
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FsWriteStreamDoneResponse {
-    pub handle_id: String,
-    /// 实际落盘的总字节数
-    pub total_bytes: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsWriteFileParams {
@@ -1089,9 +946,6 @@ impl_wire_filesystem_request! {
     WireFsWalkParams => FsWalkParams { path, options },
     WireFsRemoveParams => FsRemoveParams { path, recursive, force, follow_symlinks },
     WireFsCopyParams => FsCopyParams { source_path, destination_path, recursive },
-    // nova 自有流式通道按同一纪律接入入口解析。
-    WireFsReadStreamParams => FsReadStreamParams { handle_id, path, offset, len, block_size },
-    WireFsWriteStreamParams => FsWriteStreamParams { handle_id, path, offset },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2115,66 +1969,9 @@ mod tests {
         );
     }
 
-    /// `fs/writeStream` 续传字段（v1.12，nova 自有通道）：offset/sandbox 仅带
     /// `#[serde(default)]`（无 skip_serializing_if），序列化缺省也产出显式 null
     /// （见下方金标 `"sandbox": null`）；反序列化缺省/显式 null 均归一为 None
     /// （创建/截断），Some(n) 线上直出；Wire 入口解析归一。
-    #[test]
-    fn write_stream_offset_is_an_optional_wire_addition() {
-        use super::FsWriteStreamParams;
-        use super::WireFsWriteStreamParams;
-
-        let resume = FsWriteStreamParams {
-            handle_id: "w1".to_string(),
-            path: PathUri::parse("file:///tmp/out.bin").expect("path URI"),
-            offset: Some(6),
-            sandbox: None,
-        };
-        let wire = serde_json::to_value(WireFsWriteStreamParams::from(resume.clone()))
-            .expect("serialize wire write stream params");
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "handleId": "w1",
-                "path": "file:///tmp/out.bin",
-                "offset": 6,
-                "sandbox": null,
-            }),
-        );
-        assert_eq!(
-            serde_json::from_value::<WireFsWriteStreamParams>(wire)
-                .expect("deserialize wire write stream params")
-                .try_into_request(|sandbox| {
-                    let cwd = sandbox.cwd().expect("client policy cwd").clone();
-                    Ok(sandbox.into_context(cwd))
-                })
-                .expect("resolve write stream request"),
-            resume,
-        );
-
-        // 缺省/显式 null 均解析为 None（旧产线形状照旧可收）
-        for json in [
-            serde_json::json!({"handleId": "w2", "path": "file:///tmp/out.bin"}),
-            serde_json::json!({"handleId": "w2", "path": "file:///tmp/out.bin", "offset": null}),
-        ] {
-            let parsed = serde_json::from_value::<WireFsWriteStreamParams>(json)
-                .expect("legacy write stream shape should deserialize")
-                .try_into_request(|sandbox| {
-                    let cwd = sandbox.cwd().expect("client policy cwd").clone();
-                    Ok(sandbox.into_context(cwd))
-                })
-                .expect("resolve write stream request");
-            assert_eq!(
-                parsed,
-                FsWriteStreamParams {
-                    handle_id: "w2".to_string(),
-                    path: PathUri::parse("file:///tmp/out.bin").expect("path URI"),
-                    offset: None,
-                    sandbox: None,
-                }
-            );
-        }
-    }
 
     #[test]
     fn windows_sandbox_selection_keeps_legacy_wire_field_and_accepts_mxc() {

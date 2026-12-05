@@ -16,7 +16,7 @@
 ## 线上层次
 
 ```text
-exec JSON-RPC v1.13
+exec JSON-RPC v2.0
   → Noise hybrid IK（X25519 + ML-KEM-768、AES-GCM、SHA-256）
   → RelayMessageFrame Protobuf（版本 1）
   → WebSocket / Nova Rendezvous

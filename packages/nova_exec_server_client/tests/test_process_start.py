@@ -10,14 +10,21 @@
 - ProcessOutput 透传 failure/sandbox_denied。
 """
 
+import asyncio
+
 import pytest
 from fake_transport import FakeTransport
-from nova_exec_protocol import ExecMetadata
+from nova_async import AbortController, AbortedError
+from nova_exec_protocol import EnvironmentInfo, ExecMetadata
 
 from nova_exec_server_client import ConnectionError, ExecutorClient, ProtocolError
-from nova_exec_server_client.process import ProcessManager
+from nova_exec_server_client.process import ProcessManager, _merge_prepend_path_dirs
 
-INIT_OK = {"sessionId": "fake-session", "protocolVersion": "1.13"}
+INIT_OK = {
+    "sessionId": "fake-session",
+    "protocolVersion": "2.0",
+    "environmentInfo": {"shell": {"name": "zsh", "path": "/bin/zsh"}},
+}
 
 
 def make_process() -> tuple[ProcessManager, FakeTransport]:
@@ -104,6 +111,70 @@ async def test_read_retries_transport_closed_with_same_after_seq():
         41,
     ]  # 重试带原 afterSeq
     await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_handle_read_advances_after_seq_and_returns_only_new_chunks():
+    """同一 ProcessHandle 连续轮询必须携带上次 nextSeq，不能重复回放。"""
+
+    class IncrementalReadTransport(FakeTransport):
+        def __init__(self):
+            super().__init__({"process/start": {"processId": "p-1"}})
+            self.after_seqs = []
+
+        async def send_request(
+            self, method, params=None, *, channel=None, for_cleanup=False
+        ):
+            if method == "process/read":
+                after_seq = (params or {}).get("afterSeq")
+                self.after_seqs.append(after_seq)
+                if after_seq is None:
+                    return {
+                        "chunks": [{"seq": 1, "stream": "stdout", "chunk": "b25l"}],
+                        "nextSeq": 2,
+                        "exited": False,
+                        "closed": False,
+                    }
+                if after_seq == 1:
+                    return {
+                        "chunks": [{"seq": 2, "stream": "stdout", "chunk": "dHdv"}],
+                        "nextSeq": 3,
+                        "exited": True,
+                        "exitCode": 0,
+                        "closed": True,
+                    }
+                raise AssertionError(f"unexpected afterSeq: {after_seq}")
+            return await super().send_request(method, params, channel=channel)
+
+    transport = IncrementalReadTransport()
+    process = ProcessManager(transport)
+    handle = await process.start(["cmd"], "/tmp")
+
+    first = await handle.read()
+    second = await handle.read()
+
+    assert first.chunks == [b"one"]
+    assert second.chunks == [b"two"]
+    assert transport.after_seqs == [None, 1]
+
+
+@pytest.mark.asyncio
+async def test_handle_read_default_wait_ms_is_zero():
+    """句柄缺省读取与 codex 补拉一致：waitMs=0，立即返回当前保留输出。"""
+    transport = FakeTransport(
+        {
+            "process/start": {"processId": "p-1"},
+            "process/read": READ_OK,
+        }
+    )
+    process = ProcessManager(transport)
+    handle = await process.start(["cmd"], "/tmp")
+
+    await handle.read()
+
+    method, params, _ = transport.requests[-1]
+    assert method == "process/read"
+    assert params["waitMs"] == 0
 
 
 @pytest.mark.asyncio
@@ -299,3 +370,148 @@ async def test_process_output_carries_failure_and_sandbox_denied():
     output = await client.process.read("p-1")
     assert output.failure is None and output.sandbox_denied is False
     await client.disconnect()
+
+
+def _environment_info(platform: str, directories: list[str]) -> EnvironmentInfo:
+    return EnvironmentInfo.model_validate(
+        {
+            "shell": {"name": "zsh", "path": "/bin/zsh"},
+            "platformOs": platform,
+            "prependPathDirs": directories,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_prepends_executor_path_dirs_and_preserves_env():
+    transport = FakeTransport({"process/start": {"processId": "p-1"}})
+
+    async def environment_info():
+        return _environment_info(
+            "macos", ["file:///opt/nova/bin", "file:///opt/nova/other"]
+        )
+
+    process = ProcessManager(transport, environment_info=environment_info)
+    await process.start(
+        ["true"],
+        "/tmp",
+        env={"PATH": "/usr/bin:/bin", "NOVA_TEST": "kept"},
+    )
+
+    _, params, _ = transport.requests[0]
+    assert params["env"] == {
+        "PATH": "/opt/nova/bin:/opt/nova/other:/usr/bin:/bin",
+        "NOVA_TEST": "kept",
+    }
+
+
+@pytest.mark.asyncio
+async def test_start_deduplicates_path_dirs_and_handles_missing_path():
+    transport = FakeTransport({"process/start": {"processId": "p-1"}})
+
+    async def environment_info():
+        return _environment_info(
+            "macos", ["file:///opt/nova/bin", "file:///opt/nova/bin"]
+        )
+
+    process = ProcessManager(transport, environment_info=environment_info)
+    await process.start(["true"], "/tmp", env={"OTHER": "value"})
+
+    _, params, _ = transport.requests[0]
+    assert params["env"] == {"OTHER": "value", "PATH": "/opt/nova/bin"}
+
+
+def test_prepend_path_dirs_converts_windows_uris_and_separator():
+    info = _environment_info(
+        "windows", ["file:///C:/nova/bin", "file://server/share/tools"]
+    )
+    merged = _merge_prepend_path_dirs({"Path": "C:\\Windows\\System32"}, info)
+    assert (
+        merged["Path"] == "C:\\nova\\bin;\\\\server\\share\\tools;C:\\Windows\\System32"
+    )
+
+
+def test_prepend_path_dirs_preserves_existing_windows_path_key():
+    info = _environment_info("windows", ["file:///C:/nova/bin"])
+    merged = _merge_prepend_path_dirs({"Path": "C:\\Windows\\System32"}, info)
+    assert merged["Path"] == "C:\\nova\\bin;C:\\Windows\\System32"
+
+
+@pytest.mark.asyncio
+async def test_invalid_prepend_path_uri_is_rejected_before_start():
+    transport = FakeTransport({"process/start": {"processId": "p-1"}})
+
+    async def environment_info():
+        return _environment_info("macos", ["https://example.com/tools"])
+
+    process = ProcessManager(transport, environment_info=environment_info)
+    with pytest.raises(ProtocolError, match="not a file URI"):
+        await process.start(["true"], "/tmp")
+    assert transport.requests == []
+
+
+@pytest.mark.asyncio
+async def test_executor_client_wires_environment_info_to_process_start():
+    transport = FakeTransport(
+        {
+            "initialize": {
+                "sessionId": "fake-session",
+                "protocolVersion": "2.0",
+                "environmentInfo": {
+                    "shell": {"name": "zsh", "path": "/bin/zsh"},
+                    "platformOs": "macos",
+                    "prependPathDirs": ["file:///opt/nova/bin"],
+                },
+            },
+            "process/start": {"processId": "p-1"},
+        }
+    )
+    client = ExecutorClient(transport=transport)
+    await client.connect()
+    await client.process.start(["true"], "/tmp", env={"PATH": "/usr/bin"})
+
+    _, params, _ = transport.requests[-1]
+    assert params["env"]["PATH"] == "/opt/nova/bin:/usr/bin"
+    await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_start_pre_aborted_does_not_fetch_environment_info():
+    transport = FakeTransport({"process/start": {"processId": "p-1"}})
+    calls = 0
+
+    async def environment_info():
+        nonlocal calls
+        calls += 1
+        return _environment_info("macos", ["file:///opt/nova/bin"])
+
+    controller = AbortController()
+    controller.abort()
+    process = ProcessManager(transport, environment_info=environment_info)
+    with pytest.raises(AbortedError):
+        await process.start(["true"], "/tmp", signal=controller.signal)
+    assert calls == 0
+    assert transport.requests == []
+
+
+@pytest.mark.asyncio
+async def test_start_abort_during_environment_info_fetch_stops_before_start():
+    transport = FakeTransport({"process/start": {"processId": "p-1"}})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def environment_info():
+        started.set()
+        await release.wait()
+        return _environment_info("macos", ["file:///opt/nova/bin"])
+
+    controller = AbortController()
+    process = ProcessManager(transport, environment_info=environment_info)
+    task = asyncio.create_task(
+        process.start(["true"], "/tmp", signal=controller.signal)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+    controller.abort()
+    with pytest.raises(AbortedError):
+        await task
+    assert not any(method == "process/start" for method, _, _ in transport.requests)

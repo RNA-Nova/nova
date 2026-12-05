@@ -88,7 +88,7 @@ from .errors import (
     TransportError,
 )
 from .fs import FileSystemManager
-from .notifications import NotificationRouter, ReadStreamEvent
+from .notifications import NotificationRouter
 from .pool import CHANNEL_CONTROL, CHANNEL_DATA, DATA_CHANNEL_METHODS, TransportPool
 from .process import ProcessHandle, ProcessManager, ProcessOutput
 from .pty import PtyHandle, PtyManager
@@ -122,7 +122,6 @@ __all__ = [
     "ReconnectStrategy",
     "ManagedTransport",
     "NotificationRouter",
-    "ReadStreamEvent",
     # 协议模型（沙箱/HTTP/环境元数据）
     "FileSystemSandboxContext",
     "ExecPermissionProfile",

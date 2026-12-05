@@ -10,8 +10,8 @@
 on_notification/is_connected），各管理器无需感知通道存在：未命中路由表的
 方法走默认通道；路由目标通道未配置时回退默认通道（单连接场景自然成立）。
 
-注意：服务端句柄状态（写流/读流/进程）随连接存活，故**每个通道一条连接**，
-不做通道内多连接轮询（写流 chunk 跨连接会因"未知句柄"失败）。
+注意：文件句柄随连接存活（进程另有会话恢复语义），故**每个通道一条连接**，
+不做通道内多连接轮询（文件块跨连接会因"未知句柄"失败）。
 """
 
 from __future__ import annotations
@@ -21,12 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from nova_async import AbortSignal
-from nova_exec_protocol import (
-    FS_READ_STREAM,
-    FS_WRITE_STREAM,
-    FS_WRITE_STREAM_CHUNK,
-    FS_WRITE_STREAM_DONE,
-)
+from nova_exec_protocol import FS_CLOSE, FS_OPEN, FS_READ_BLOCK, FS_WRITE_BLOCK
 
 from .transport import Transport, _signal_kwarg
 
@@ -38,10 +33,10 @@ CHANNEL_DATA = "data"
 #: 默认数据面方法集（按方法名路由；将来新增数据面方法在此扩展）
 DATA_CHANNEL_METHODS: frozenset[str] = frozenset(
     {
-        FS_READ_STREAM,
-        FS_WRITE_STREAM,
-        FS_WRITE_STREAM_CHUNK,
-        FS_WRITE_STREAM_DONE,
+        FS_OPEN,
+        FS_READ_BLOCK,
+        FS_WRITE_BLOCK,
+        FS_CLOSE,
     }
 )
 
@@ -140,7 +135,7 @@ class TransportPool:
         *,
         channel: str | None = None,
     ) -> None:
-        """发送 JSON-RPC 通知（按通道路由——写流 chunk 与开句柄同连接）"""
+        """发送 JSON-RPC 通知（按通道路由）"""
         await self._pick(method, channel).send_notification(method, params)
 
     def on_notification(self, handler: Callable[[dict], Awaitable[None]]) -> None:

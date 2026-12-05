@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable
 from urllib.parse import quote
 
-from nova_async import AbortedError, AbortSignal, TaskTracker, await_with_signal
+from nova_async import AbortedError, AbortSignal, TaskTracker
 from nova_exec_protocol import (
     ENVIRONMENT_INFO,
     FS_CANONICALIZE,
@@ -21,15 +21,10 @@ from nova_exec_protocol import (
     FS_READ_BLOCK,
     FS_READ_DIRECTORY,
     FS_READ_FILE,
-    FS_READ_STREAM,
     FS_REMOVE,
     FS_WALK,
     FS_WRITE_BLOCK,
     FS_WRITE_FILE,
-    FS_WRITE_STREAM,
-    FS_WRITE_STREAM_CHUNK,
-    FS_WRITE_STREAM_DONE,
-    MAX_WRITE_STREAM_CHUNK_BYTES,
     DirEntry,
     EnvironmentInfo,
     FileMetadata,
@@ -49,32 +44,19 @@ from nova_exec_protocol import (
     FsReadDirectoryResponse,
     FsReadFileParams,
     FsReadFileResponse,
-    FsReadStreamParams,
-    FsReadStreamResponse,
     FsRemoveParams,
     FsWalkParams,
     FsWriteBlockParams,
     FsWriteBlockResponse,
     FsWriteFileParams,
-    FsWriteStreamChunkNotification,
-    FsWriteStreamDoneParams,
-    FsWriteStreamDoneResponse,
-    FsWriteStreamParams,
-    FsWriteStreamResponse,
     WalkEntry,
     WalkError,
     WalkOptions,
     WalkOutcome,
 )
 
-from .errors import (
-    JSON_RPC_METHOD_NOT_FOUND,
-    FileSystemError,
-    ProtocolError,
-    TimeoutError,
-    TransportError,
-)
-from .notifications import NotificationRouter, ReadStreamEvent
+from .errors import JSON_RPC_METHOD_NOT_FOUND, FileSystemError, ProtocolError
+from .notifications import NotificationRouter
 from .transport import Transport, _signal_kwarg
 
 #: walk 上限（对位 Rust exec-server-file-system 的 MAX_WALK_* 族与响应字节
@@ -83,12 +65,13 @@ MAX_WALK_DEPTH = 64
 MAX_WALK_DIRECTORIES = 10_000
 MAX_WALK_ENTRIES = 50_000
 MAX_WALK_RESPONSE_BYTES = 4 * 1024 * 1024
+FILE_BLOCK_SIZE = 1024 * 1024
 WALK_RESPONSE_ITEM_OVERHEAD_BYTES = 64
 
 
 def _new_handle_id(prefix: str) -> str:
     """生成 fs 句柄 id：uuid4 随机（取代 id() 对象地址复用 + 时间戳模数的
-    碰撞面），截断保持全长 <= 32 字节（服务端 MAX_FILE_READ/WRITE_HANDLE_ID_BYTES
+    碰撞面），截断保持全长 <= 32 字节（服务端 MAX_FILE_HANDLE_ID_BYTES
     上限；120bit 随机量对会话内句柄足够）"""
     return f"{prefix}-{uuid.uuid4().hex[:30]}"
 
@@ -199,91 +182,64 @@ class FileSystemManager:
         sandbox: FileSystemSandboxContext | None = None,
         signal: AbortSignal | None = None,
     ) -> AsyncIterator[bytes]:
-        """流式读取文件（大文件推荐）
+        """流式读取文件：线上使用 codex 的 fs/open + fs/readBlock + fs/close。
 
-        `sandbox`（v1.10 起服务端按请求沙箱开门，能力位
-        sandboxedFileStreaming）：FileSystemSandboxContext 的模型实例，
-        语义同 `open()`；None = 无上下文直开（现状语义）。
-        `signal`：取消词汇——开门请求与逐块消费（queue 等待）两段竞速，
-        AbortedError 直通；收摊纪律不破（finally 注销路由 + 未收摊补
-        fs/close，同消费者中途放弃路径）。
-
-        协议序列：先注册推送路由再发 `fs/readStream` 请求（服务端响应后即开始
-        推送，注册不能比推送晚到）→ 逐块收 `fs/readStream/chunk` →
-        `fs/readStream/done` 收尾。
-
-        收尾校验（done 语义，缺一即 FileSystemError）：
-        - done 携带 error：服务端读失败（旧版静默吞掉的缺陷，已修）
-        - done 的 totalBytes 与实际收齐字节数不等：传输丢块/断线截断
-          （连接恢复窗口内推送丢失由此兜底，不静默产出截断数据）
-
-        背压：每流队列上限 READ_STREAM_QUEUE_CAPACITY 块——消费过慢宁可
-        断流报错（FileSystemError），不阻塞连接级通知分发（对位 Rust 的
-        try_send 断流语义）。
-
-        放弃收摊（对位 Rust `PushReadRegistration::drop`）：消费者中途放弃
-        （break/aclose/cancel——未收到 done/failed 终态）或客户端本地断流
-        （背压队列满/畸形推送兜底合成的 failed）时 best-effort 经注册同通道发
-        `fs/close`（句柄随连接存活）；不补这一手，服务端会把整个文件读完并
-        推入无人接收的路由。done / 服务端 failed 终态服务端已自行收摊，
-        连接清扫（fail_channel）句柄随连接消亡，均不再发。
+        每次打开使用唯一 ID，客户端按 offset 逐块拉取；消费节奏即背压。
+        中途放弃、读失败或取消时，以注册时同一通道 best-effort 补发 fs/close。
         """
-        handle_id = _new_handle_id("s")
-        queue = self._router.register_stream(
-            handle_id, channel=self._stream_channel(FS_READ_STREAM)
-        )
-
-        params = FsReadStreamParams(
-            handleId=handle_id,
-            path=path,
-            offset=offset,
-            len=length,
-            blockSize=block_size,
-            sandbox=sandbox,
-        )
-        try:
-            result = await self._transport.send_request(
-                FS_READ_STREAM,
-                params.model_dump(by_alias=True),
-                **_signal_kwarg(signal),
+        if not 1 <= block_size <= FILE_BLOCK_SIZE:
+            raise ValueError(
+                f"block_size 须在 1..{FILE_BLOCK_SIZE} 之间，收到 {block_size}"
             )
-        except Exception:
-            # 开流失败即注销路由（对位 Rust open_push 的失败清理——含
-            # AbortedError 取消词汇：signal 触发同走这里）
-            self._router.unregister_stream(handle_id)
-            raise
-        FsReadStreamResponse.model_validate(result)
-
+        if length == 0:
+            return
+        handle_id = await self.open(path, sandbox=sandbox, signal=signal)
         received = 0
-        terminated = False  # 服务端句柄已收摊/消亡 = 不再补 fs/close
+        close_handled = False
         try:
-            while True:
-                # queue 等待经竞速包装（signal 为 None 时零开销直通）：
-                # signal 触发即抛 AbortedError，收摊归 finally
-                event: ReadStreamEvent = await await_with_signal(queue.get(), signal)
-                if event.kind == "failed":
-                    # 服务端终态/连接清扫（server_settled=True）句柄已消亡；
-                    # 本地断流（背压/畸形兜底）服务端句柄仍活——走未收摊路径
-                    terminated = event.server_settled
-                    raise FileSystemError(
-                        f"read stream `{handle_id}` failed: {event.error}"
+            while length is None or received < length:
+                request_len = (
+                    block_size if length is None else min(block_size, length - received)
+                )
+                chunk, eof = await self.read_block(
+                    handle_id,
+                    offset + received,
+                    request_len,
+                    signal=signal,
+                )
+                if len(chunk) > request_len:
+                    raise ProtocolError(
+                        "fs/readBlock returned more bytes than requested"
                     )
-                if event.kind == "done":
-                    terminated = True
-                    if received != event.total_bytes:
-                        raise FileSystemError(
-                            f"read stream `{handle_id}` incomplete: received "
-                            f"{received} bytes, server sent {event.total_bytes}"
+                if chunk:
+                    received += len(chunk)
+                terminal = eof or (length is not None and received >= length)
+                if terminal:
+                    # 对位 Rust：正常 EOF 先等 close 落定再交付末块；close 失败不
+                    # 吞掉已读数据，转入 Drop 同款的 best-effort 收摊。
+                    try:
+                        await self.close(
+                            handle_id,
+                            channel=self._stream_channel(FS_READ_BLOCK),
+                            signal=signal,
                         )
+                    except (AbortedError, asyncio.CancelledError):
+                        raise
+                    except Exception:
+                        self._spawn_close(handle_id, FS_READ_BLOCK)
+                    close_handled = True
+                if chunk:
+                    yield chunk
+                if terminal:
                     break
-                received += len(event.chunk)
-                yield event.chunk
+                if not chunk:
+                    raise ProtocolError(
+                        "fs/readBlock returned an empty non-terminal block"
+                    )
         finally:
-            self._router.unregister_stream(handle_id)
-            if not terminated:
-                # 消费者中途放弃/连接断开/本地断流：best-effort fs/close 收摊
-                # （对位 Rust PushReadRegistration::drop 的 active=true 分支）
-                self._spawn_close(handle_id, FS_READ_STREAM)
+            if not close_handled:
+                # 中途放弃、读失败或取消即发即忘，不把取消路径挂在 close 上。
+                self._spawn_close(handle_id, FS_READ_BLOCK)
 
     async def write_file(
         self,
@@ -316,317 +272,61 @@ class FileSystemManager:
         path: str,
         chunks: AsyncIterable[bytes] | Iterable[bytes],
         block_size: int = 256 * 1024,
-        offset: int | None = None,
         *,
         sandbox: FileSystemSandboxContext | None = None,
         signal: AbortSignal | None = None,
     ) -> int:
-        """流式写入文件（大文件推荐），返回实际落盘总字节数。
+        """流式写入文件：线上使用 codex 的 fs/open(replace) + fs/writeBlock。
 
-        与 read_stream 方向对偶（客户端分片推，服务端按 seq 严格序落盘）：
-
-        - `chunks`：字节源（同步/异步可迭代），每片再按 `block_size` 切块；
-          整块 `bytes` 请直接用 `write_file`
-        - `offset`（v1.12 断点续传）：None = 创建/截断（现状语义）；
-          Some(n) = 不截断、从 n 续写（n 不得超当前文件长度，服务端
-          越界/缺失文件即拒）
-        - `sandbox`（v1.10 起服务端按请求沙箱开门写，能力位
-          sandboxedFileStreaming）：FileSystemSandboxContext 的模型实例；
-          None = 无上下文直开（现状语义）
-        - 协议序列：`fs/writeStream` 请求开句柄 → `fs/writeStream/chunk`
-          通知（seq 从 0 连续）→ 空块 `eof=True` 收尾 → `fs/writeStream/done`
-          请求确认（done.totalBytes 为全量语义：offset 起点 + 本次流式字节数）
-        - 背压（队列有界，v1.12 之后）：chunk 通知 fire-and-forget——服务端
-          不再拖慢发送方；队列满（客户端持续领先落盘 16 块）流终态失败，
-          done 回报 -32600 "queue full"（语义=降速后重试）
-        - 中断语义（v1.12 翻转）：服务端中止/断连不再删半成品——文件留在
-          盘上可续传；本地异常**或取消**（CancelledError 非 Exception 子类，
-          except 形态会漏捕——写句柄连同 fd/槽在服务端干等泄漏）时客户端发
-          `fs/close` 主动中止（与 read_stream 收摊同纪律：即发即忘、落点与
-          注册同通道——句柄状态随连接）；chunk 通知无回执，服务端业务错误
-          （乱序/超限/队列满/写盘失败）留到 done 回报，这里转为 FileSystemError
-        - `signal`（取消词汇）：开门与 done 落定两段竞速，AbortedError 直通；
-          chunk 推送段为即发即忘通知（无等待点）——推送途中的 signal 触发
-          经 done 段的举旗点快失败收口，done 段取消（回执丢失，落地不可知）
-          同样补 `fs/close` 收摊（已落地则静默无效，未落地则中止写流）
+        客户端逐块等待写盘确认，当前块失败立即中止；返回最终文件游标。
+        中止、取消或字节源异常时，best-effort 补发 fs/close。
         """
         if isinstance(chunks, (bytes, bytearray, memoryview)):
             raise TypeError("chunks 需为字节迭代器；整块字节请用 write_file")
-        if not 1 <= block_size <= MAX_WRITE_STREAM_CHUNK_BYTES:
+        if not 1 <= block_size <= FILE_BLOCK_SIZE:
             raise ValueError(
-                f"block_size 须在 1..{MAX_WRITE_STREAM_CHUNK_BYTES} 之间"
-                f"（服务端单块上限），收到 {block_size}"
+                f"block_size 须在 1..{FILE_BLOCK_SIZE} 之间，收到 {block_size}"
             )
 
-        handle_id = _new_handle_id("w")
-        params = FsWriteStreamParams(
-            handleId=handle_id, path=path, offset=offset, sandbox=sandbox
+        handle_id = await self.open(
+            path,
+            mode=FsOpenMode.REPLACE,
+            sandbox=sandbox,
+            signal=signal,
         )
-        result = await self._transport.send_request(
-            FS_WRITE_STREAM, params.model_dump(by_alias=True), **_signal_kwarg(signal)
-        )
-        FsWriteStreamResponse.model_validate(result)
-
-        seq = 0
+        cursor = 0
         completed = False
         try:
             async for piece in _iterate_bytes(chunks):
                 for piece_offset in range(0, len(piece), block_size):
-                    notification = FsWriteStreamChunkNotification(
-                        handleId=handle_id,
-                        seq=seq,
-                        chunk=piece[piece_offset : piece_offset + block_size],
-                        eof=False,
-                    )
-                    await self._transport.send_notification(
-                        FS_WRITE_STREAM_CHUNK,
-                        notification.model_dump(by_alias=True),
-                    )
-                    seq += 1
-            # 空块 eof=True 收尾（服务端状态机要求见过 eof 块才接受 done）
-            await self._transport.send_notification(
-                FS_WRITE_STREAM_CHUNK,
-                FsWriteStreamChunkNotification(
-                    handleId=handle_id, seq=seq, chunk=b"", eof=True
-                ).model_dump(by_alias=True),
-            )
+                    chunk = piece[piece_offset : piece_offset + block_size]
+                    try:
+                        await self.write_block(
+                            handle_id,
+                            cursor,
+                            chunk,
+                            signal=signal,
+                        )
+                    except ProtocolError as err:
+                        raise FileSystemError(
+                            f"write stream `{handle_id}` failed: {err}"
+                        ) from err
+                    cursor += len(chunk)
             completed = True
         finally:
             if not completed:
-                # 中止（字节源异常/断线/取消）：服务端对写流句柄的 fs/close 即
-                # abort（v1.12 起不再删半成品——文件留在盘上可续传）；即发即忘
-                # 同 read_stream 收摊纪律，连接已死时尽力而为
-                self._spawn_close(handle_id, FS_WRITE_STREAM)
-
+                self._spawn_close(handle_id, FS_OPEN)
         try:
-            result = await self._transport.send_request(
-                FS_WRITE_STREAM_DONE,
-                FsWriteStreamDoneParams(handleId=handle_id).model_dump(by_alias=True),
-                **_signal_kwarg(signal),
+            await self.close(
+                handle_id,
+                channel=self._stream_channel(FS_OPEN),
+                signal=signal,
             )
-        except AbortedError:
-            # done 回执丢失（signal 触发——预触发则 done 未发、在飞取消则落地
-            # 不可知）：同收摊纪律 best-effort fs/close——done 已落地则 close
-            # 静默无效（服务端 fs/close 恒 Ok），未落地则中止写流（v1.12 起
-            # 半成品留盘可续传）
-            self._spawn_close(handle_id, FS_WRITE_STREAM)
+        except (AbortedError, asyncio.CancelledError):
+            # close 在飞时被取消同样必须收摊；裸 CancelledError 不得绕过补关。
+            self._spawn_close(handle_id, FS_OPEN)
             raise
-        except ProtocolError as e:
-            # 服务端把流业务错误留到 done 回报（v1.12 起半成品留在盘上）
-            raise FileSystemError(f"write stream `{handle_id}` failed: {e}") from e
-        response = FsWriteStreamDoneResponse.model_validate(result)
-        return response.total_bytes
-
-    async def write_stream_resumable(
-        self,
-        path: str,
-        data_source: (
-            bytes | bytearray | memoryview | AsyncIterable[bytes] | Iterable[bytes]
-        ),
-        *,
-        block_size: int = 256 * 1024,
-        offset: int = 0,
-        max_resume_attempts: int = 3,
-        sandbox: FileSystemSandboxContext | None = None,
-        signal: AbortSignal | None = None,
-    ) -> int:
-        """断点续传的流式写入（v1.12，nova 自有通道）：断线后重连续传。
-
-        流程：记账已确认字节 → 断线时经 getMetadata 对账服务端文件大小 →
-        带 `offset` 重开流续传（源从头重迭代、跳过已确认前缀）→ done 对账
-        totalBytes（全量语义：续传起点 + 本轮推送字节数，与服务端一致才返回）。
-
-        - `data_source`：`bytes` 或可重复迭代（`__iter__` 每次产新迭代器）的
-          字节源；一次性迭代器/生成器在需要续传时无法重放——将以
-          FileSystemError 明确报错而非静默产出错数据
-        - `offset`：初始续传起点（0 = 新上传，创建/截断）
-        - `max_resume_attempts`：断线后续传的最大重试次数（传输层恢复基建
-          （ManagedTransport）兜不住时的兜底轮次）
-        - `sandbox`：语义同 `write_stream`；续传重开与断线对账（getMetadata）
-          同样透传
-        - `signal`：取消词汇——透传每轮 write_stream 与对账 getMetadata；
-          AbortedError 直通（不是传输类错误，不进续传重试）
-        - 返回服务端确认的全量字节数；done 对账不符、服务端文件缩水或断线
-          窗口内文件被外部追加（外来增长）即 FileSystemError
-        """
-        confirmed = offset
-        attempts = 0
-        while True:
-            chunks = _TallyingSource(_replay_bytes_from(data_source, confirmed))
-            try:
-                total = await self.write_stream(
-                    path,
-                    chunks,
-                    block_size=block_size,
-                    offset=confirmed if confirmed > 0 else None,
-                    sandbox=sandbox,
-                    signal=signal,
-                )
-            except (TransportError, TimeoutError) as err:
-                attempts += 1
-                if attempts > max_resume_attempts:
-                    raise FileSystemError(
-                        f"write stream `{path}` failed after {attempts} resume attempts: {err}"
-                    ) from err
-                # 续传要重放源——一次性迭代器/生成器无法重放，明确报错而非
-                # 静默产出错数据
-                _ensure_replayable(data_source)
-                # 对账请求本身也可能撞上另一条通道尚未完成的恢复（典型为
-                # 数据面写流断开、控制面 getMetadata 同时离线）。对账失败不能
-                # 逃出续传循环，更不能在未经对账时按旧 offset 直接重开写流；
-                # 与写流共用同一有界重试预算，直到拿到可信服务端游标。
-                while True:
-                    try:
-                        confirmed = await self._reconcile_write_offset(
-                            path,
-                            confirmed,
-                            chunks.count,
-                            sandbox=sandbox,
-                            signal=signal,
-                        )
-                        break
-                    except (TransportError, TimeoutError) as reconcile_err:
-                        attempts += 1
-                        if attempts > max_resume_attempts:
-                            raise FileSystemError(
-                                f"write stream `{path}` reconciliation failed after "
-                                f"{attempts} resume attempts: {reconcile_err}"
-                            ) from reconcile_err
-                        # 让 stdout EOF / 进程退出监督器先发布 recovering；否则
-                        # 对账在 connected→recovering 的竞态窗口会连续拿到
-                        # not connected，在事件循环一次也未让出时烧完全部预算。
-                        await asyncio.sleep(0)
-                continue
-            # done 对账：全量字节数 = 本轮起点 + 本轮推送
-            if total != confirmed + chunks.count:
-                raise FileSystemError(
-                    f"write stream reconciliation failed: server confirmed "
-                    f"{total} bytes, client pushed {chunks.count} bytes "
-                    f"from offset {confirmed}"
-                )
-            return total
-
-    async def read_stream_resumable(
-        self,
-        path: str,
-        block_size: int = 256 * 1024,
-        offset: int = 0,
-        length: int | None = None,
-        max_resume_attempts: int = 3,
-        *,
-        sandbox: FileSystemSandboxContext | None = None,
-        signal: AbortSignal | None = None,
-    ) -> AsyncIterator[bytes]:
-        """断点续传的流式读取（v1.12，nova 自有通道）：断线后重连续读。
-
-        读侧无服务端可变状态——记账已收字节，断线后带 offset 重开流续读；
-        每轮 done 对账该轮字节数（read_stream 内建校验），跨轮游标连续。
-        仅对传输截断（done 字节数不符）与连接/超时错误续传；服务端读失败
-        （done 携带 error，如权限拒绝）原样抛出不重试。
-
-        `sandbox`：语义同 `read_stream`；重开 readStream 续读时同样透传。
-        `signal`：取消词汇——透传每轮 read_stream；AbortedError 直通不重试。
-        """
-        produced = 0
-        attempts = 0
-        while True:
-            remaining = None if length is None else length - produced
-            if remaining is not None and remaining <= 0:
-                return
-            try:
-                async for chunk in self.read_stream(
-                    path,
-                    block_size=block_size,
-                    offset=offset + produced,
-                    length=remaining,
-                    sandbox=sandbox,
-                    signal=signal,
-                ):
-                    produced += len(chunk)
-                    yield chunk
-                return
-            except (TransportError, TimeoutError) as err:
-                attempts = self._resume_attempt_or_raise(
-                    path, attempts, max_resume_attempts, err
-                )
-            except FileSystemError as err:
-                # 只对传输形态的错误续传：done 字节不符（"incomplete"——丢块/
-                # 断线截断）与连接失败清扫（"failed to resume"/"disconnected"）。
-                # 服务端真实读失败（done 携带 error，如权限拒绝）原样抛出不重试。
-                text = str(err)
-                if not (
-                    "incomplete" in text
-                    or "failed to resume" in text
-                    or "disconnected" in text
-                    or "transport closed" in text
-                ):
-                    raise
-                attempts = self._resume_attempt_or_raise(
-                    path, attempts, max_resume_attempts, err
-                )
-
-    async def _reconcile_write_offset(
-        self,
-        path: str,
-        confirmed: int,
-        pushed: int,
-        *,
-        sandbox: FileSystemSandboxContext | None = None,
-        signal: AbortSignal | None = None,
-    ) -> int:
-        """断线后对账服务端文件大小：
-
-        - 文件缩水（服务端状态回退）即对账失败；
-        - 文件超过 `confirmed + pushed`（本轮已拉取=已推字节数）即外来增长
-          （断线窗口内被外部追加）——外来字节不得收养为"已确认"（零块上传
-          会把外来内容误判成自己的完成态）。上界取等不误杀：done 响应丢失
-          场景服务端恰好收齐全轮推送，size == confirmed + pushed。
-        `sandbox`：与 write_stream 开门同一载荷（模型实例），对账
-        getMetadata 同样透传（句柄族方法全透传纪律）。
-        `signal`：取消词汇——对账请求可被打断，AbortedError 直通。
-        """
-        try:
-            result = await self._transport.send_request(
-                FS_GET_METADATA,
-                FsGetMetadataParams(path=path, sandbox=sandbox).model_dump(
-                    by_alias=True, exclude_none=True
-                ),
-                **_signal_kwarg(signal),
-            )
-        except ProtocolError as err:
-            if err.code == -32004:
-                # NotFound：开门都没成功——从头再来
-                if confirmed == 0:
-                    return 0
-                raise FileSystemError(
-                    f"write stream reconciliation failed: server file `{path}` "
-                    f"vanished (client had {confirmed} confirmed bytes)"
-                ) from err
-            raise
-        size = int(FileMetadata.model_validate(result).size)
-        if size < confirmed:
-            raise FileSystemError(
-                f"write stream reconciliation failed: server file `{path}` shrank "
-                f"from {confirmed} to {size} bytes"
-            )
-        if size > confirmed + pushed:
-            raise FileSystemError(
-                f"write stream reconciliation failed: server file `{path}` grew "
-                f"to {size} bytes beyond {confirmed} confirmed + {pushed} pushed "
-                f"(foreign write during the disconnect window)"
-            )
-        return size
-
-    @staticmethod
-    def _resume_attempt_or_raise(
-        path: str, attempts: int, max_resume_attempts: int, err: Exception
-    ) -> int:
-        attempts += 1
-        if attempts > max_resume_attempts:
-            raise FileSystemError(
-                f"read stream `{path}` failed after {attempts} resume attempts: {err}"
-            ) from err
-        return attempts
+        return cursor
 
     async def read_dir(
         self,
@@ -1006,14 +706,10 @@ class FileSystemManager:
     ) -> None:
         """关闭随机访问句柄（读/写通用）
 
-        `channel`：池化传输下显式指定落点通道。句柄状态随连接存活——
-        readStream/writeStream 开出的句柄在数据面连接上；跨连接 close **不会
-        报错**（服务端 fs/close 对未知句柄静默成功，对位
-        file_system_handler.rs 的 close 恒 Ok），但句柄仍在数据面连接上泄漏
-        （fd/槽一直占到流自然结束）——关流式句柄必须与开流同通道
-        （read_stream/write_stream 收摊路径经 `_spawn_close` 按注册同一解析
-        落点）。None（默认）走方法路由表兜底（fs/open 句柄同连接——控制面；
-        裸传输/单连接无通道概念）。`signal`：取消词汇。
+        `channel`：池化传输下显式指定落点通道。句柄状态随连接存活，close 必须
+        与 open 落同一连接。流式读写由客户端经 open/readBlock/writeBlock 驱动，
+        收摊按块方法解析同一通道。None（默认）走方法路由表兜底；裸传输/单连接
+        无通道概念。`signal`：取消词汇。
         """
         params = FsCloseParams(handleId=handle_id)
         await self._transport.send_request(
@@ -1060,59 +756,3 @@ async def _iterate_bytes(
     else:
         for piece in chunks:
             yield bytes(piece)
-
-
-class _TallyingSource:
-    """记账包装：统计流过的字节总数（write_stream_resumable 的 done 对账用）。"""
-
-    def __init__(self, inner):
-        self._inner = inner
-        self.count = 0
-
-    async def __aiter__(self):
-        async for piece in _iterate_bytes(self._inner):
-            self.count += len(piece)
-            yield piece
-
-
-async def _replay_bytes_from(
-    source: bytes | bytearray | memoryview | AsyncIterable[bytes] | Iterable[bytes],
-    skip: int,
-) -> AsyncIterator[bytes]:
-    """从源起点重放并跳过前 `skip` 字节（断点续传的源侧游标）。
-
-    bytes 族直接切片；可重复迭代容器从头重迭代后跳过（可重放性由
-    `_ensure_replayable` 在续传前把关）。
-    """
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        data = bytes(source)
-        if skip > len(data):
-            raise FileSystemError(
-                f"resume offset {skip} exceeds the source length {len(data)}"
-            )
-        yield data[skip:]
-        return
-    skipped = 0
-    async for piece in _iterate_bytes(source):
-        if skipped + len(piece) <= skip:
-            skipped += len(piece)
-            continue
-        yield piece[skip - skipped :]
-        skipped = skip
-
-
-def _ensure_replayable(
-    source: bytes | bytearray | memoryview | AsyncIterable[bytes] | Iterable[bytes],
-) -> None:
-    """续传要重放源——裸迭代器/生成器（iter()/__aiter__() 返回自身）无法重放：
-    重迭代会静默变空或错位，明确报错而非静默产出错数据。"""
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        return
-    if hasattr(source, "__iter__") and iter(source) is not source:
-        return
-    if hasattr(source, "__aiter__") and source.__aiter__() is not source:
-        return
-    raise FileSystemError(
-        "write_stream_resumable 的数据源无法重放（一次性迭代器/生成器）——"
-        "断线续传需要 bytes 或可重复迭代容器"
-    )

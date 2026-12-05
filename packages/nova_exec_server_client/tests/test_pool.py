@@ -6,7 +6,6 @@ import asyncio
 
 import pytest
 from fake_transport import FakeTransport
-
 from nova_exec_server_client import (
     ExecutorClient,
     StdioTransport,
@@ -25,16 +24,16 @@ def make_pool() -> tuple[TransportPool, FakeTransport, FakeTransport]:
 
 @pytest.mark.asyncio
 async def test_data_plane_methods_route_to_data_channel():
-    """数据面方法（read_stream/write_stream 家族）走数据面连接"""
+    """块读写与句柄开关走数据面连接。"""
     pool, control, data = make_pool()
 
-    await pool.send_request("fs/readStream", {"handleId": "h", "path": "file:///x"})
-    await pool.send_request("fs/writeStream", {"handleId": "h", "path": "file:///x"})
-    await pool.send_notification("fs/writeStream/chunk", {"handleId": "h", "seq": 0})
-    await pool.send_request("fs/writeStream/done", {"handleId": "h"})
+    await pool.send_request("fs/open", {"handleId": "h", "path": "file:///x"})
+    await pool.send_request("fs/readBlock", {"handleId": "h", "offset": 0, "len": 1})
+    await pool.send_request("fs/writeBlock", {"handleId": "h", "offset": 0})
+    await pool.send_request("fs/close", {"handleId": "h"})
 
-    assert len(data.requests) == 3
-    assert len(data.notifications) == 1
+    assert len(data.requests) == 4
+    assert data.notifications == []
     assert control.requests == [] and control.notifications == []
 
 
@@ -59,11 +58,13 @@ async def test_explicit_channel_overrides_method_route():
     pool, control, data = make_pool()
 
     await pool.send_request("fs/close", {"handleId": "w"}, channel=CHANNEL_DATA)
-    await pool.send_request("fs/close", {"handleId": "r"})
+    await pool.send_request("fs/readFile", {"path": "file:///x"})
 
     # channel 是池级路由参数：落点正确即可，不向下游传输透传
     assert [(m, p) for m, p, _ in data.requests] == [("fs/close", {"handleId": "w"})]
-    assert [(m, p) for m, p, _ in control.requests] == [("fs/close", {"handleId": "r"})]
+    assert [(m, p) for m, p, _ in control.requests] == [
+        ("fs/readFile", {"path": "file:///x"})
+    ]
 
 
 @pytest.mark.asyncio
@@ -72,11 +73,11 @@ async def test_single_channel_pool_falls_back_to_default():
     control = FakeTransport()
     pool = TransportPool({CHANNEL_CONTROL: control})
 
-    await pool.send_request("fs/writeStream", {"handleId": "h", "path": "file:///x"})
-    await pool.send_notification("fs/writeStream/chunk", {"handleId": "h", "seq": 0})
+    await pool.send_request("fs/open", {"handleId": "h", "path": "file:///x"})
+    await pool.send_request("fs/writeBlock", {"handleId": "h", "offset": 0})
 
-    assert len(control.requests) == 1
-    assert len(control.notifications) == 1
+    assert len(control.requests) == 2
+    assert control.notifications == []
 
 
 @pytest.mark.asyncio
@@ -151,9 +152,12 @@ def make_fake_factory(sink: list) -> "callable":
             {
                 "initialize": {
                     "sessionId": "fake-session",
-                    "protocolVersion": "1.0",
+                    "protocolVersion": "2.0",
                 },
-                "environment/info": {"shell": {"name": "zsh", "path": "/bin/zsh"}},
+                "environment/info": {
+                    "shell": {"name": "zsh", "path": "/bin/zsh"},
+                    "capabilities": {"fileWriteStreaming": True},
+                },
             }
         )
         sink.append(transport)
@@ -258,8 +262,13 @@ async def test_dual_connection_fs_streams_use_data_channel():
         control, data = sink
         data.responses.update(
             {
-                "fs/writeStream": {"handleId": "h"},
-                "fs/writeStream/done": {"handleId": "h", "totalBytes": 2},
+                "environment/info": {
+                    "shell": {"name": "zsh", "path": "/bin/zsh"},
+                    "capabilities": {"fileWriteStreaming": True},
+                },
+                "fs/open": {"handleId": "h"},
+                "fs/writeBlock": {},
+                "fs/close": {},
             }
         )
 
@@ -269,10 +278,11 @@ async def test_dual_connection_fs_streams_use_data_channel():
 
         data_methods = [m for m, _, _ in data.requests]
         control_methods = [m for m, _, _ in control.requests]
-        assert "fs/writeStream" in data_methods
-        assert "fs/writeStream/done" in data_methods
+        assert "fs/open" in data_methods
+        assert "fs/writeBlock" in data_methods
+        assert "fs/close" in data_methods
         assert "environment/info" in control_methods
-        assert not any(m.startswith("fs/writeStream") for m in control_methods)
+        assert not any(m.startswith("fs/writeBlock") for m in control_methods)
     finally:
         await client.disconnect()
 
@@ -291,7 +301,7 @@ async def test_control_request_completes_while_data_request_in_flight():
             self, method, params=None, *, channel=None, for_cleanup=False
         ):
             await super().send_request(method, params, channel=channel)
-            if method == "fs/readStream":
+            if method == "fs/readBlock":
                 await release.wait()
             return {}
 
@@ -299,7 +309,7 @@ async def test_control_request_completes_while_data_request_in_flight():
     pool = TransportPool({CHANNEL_CONTROL: control, CHANNEL_DATA: data})
 
     read_task = asyncio.ensure_future(
-        pool.send_request("fs/readStream", {"handleId": "h"})
+        pool.send_request("fs/readBlock", {"handleId": "h"})
     )
     await asyncio.sleep(0)
     assert not read_task.done()  # 数据面确实在途
@@ -310,7 +320,7 @@ async def test_control_request_completes_while_data_request_in_flight():
     )
     assert result == {}
     assert [m for m, _, _ in control.requests] == ["process/terminate"]
-    assert [m for m, _, _ in data.requests] == ["fs/readStream"]
+    assert [m for m, _, _ in data.requests] == ["fs/readBlock"]
 
     release.set()
     assert await asyncio.wait_for(read_task, 2) == {}

@@ -17,7 +17,6 @@ import uuid
 from pathlib import Path
 
 from nova_exec_protocol import FileSystemSandboxContext
-
 from nova_exec_server_client import (
     AuthError,
     ExecutorClient,
@@ -231,21 +230,20 @@ class TestRelayLive(unittest.IsolatedAsyncioTestCase):
             )
         await self.wait_for_size(broken_path, len(prefix))
 
-        tail = random.Random(2003).randbytes(32 * 1024 + 1)
+        replacement = random.Random(2003).randbytes(32 * 1024 + 1)
         total = await self.client.fs.write_stream(
             broken_path,
-            [tail],
+            [replacement],
             block_size=8192,
-            offset=len(prefix),
         )
-        self.assertEqual(total, len(prefix) + len(tail))
-        self.assertEqual(await self.read_all(broken_path), prefix + tail)
+        self.assertEqual(total, len(replacement))
+        self.assertEqual(await self.read_all(broken_path), replacement)
         await self.control_probe()
 
     async def test_write_cancellation_partial_file_and_recovery(self):
         path = self.new_path("cancel-write")
         prefix = random.Random(3001).randbytes(64 * 1024)
-        tail = random.Random(3002).randbytes(64 * 1024 + 3)
+        replacement = random.Random(3002).randbytes(64 * 1024 + 3)
         source_started = asyncio.Event()
         gate = asyncio.Event()
 
@@ -265,23 +263,14 @@ class TestRelayLive(unittest.IsolatedAsyncioTestCase):
         await self.wait_for_size(path, len(prefix))
 
         total = await self.client.fs.write_stream(
-            path, [tail], block_size=16 * 1024, offset=len(prefix)
+            path, [replacement], block_size=16 * 1024
         )
-        self.assertEqual(total, len(prefix) + len(tail))
-        self.assertEqual(await self.read_all(path), prefix + tail)
+        self.assertEqual(total, len(replacement))
+        self.assertEqual(await self.read_all(path), replacement)
         await self.control_probe()
 
-    async def test_invalid_offsets_missing_files_and_directory_targets(self):
-        path = self.new_path("invalid-offset")
-        await self.client.fs.write_stream(path, [b"abc"], block_size=2)
-        with self.assertRaises(ProtocolError) as raised:
-            await self.client.fs.write_stream(path, [b"bad"], block_size=2, offset=4)
-        self.assertEqual(raised.exception.code, -32600)
-        self.assertEqual(await self.read_all(path), b"abc")
-
+    async def test_missing_files_and_directory_targets(self):
         missing = self.new_path("missing")
-        with self.assertRaises((ProtocolError, FileSystemError)):
-            await self.client.fs.write_stream(missing, [b"x"], block_size=1, offset=1)
         with self.assertRaises((ProtocolError, FileSystemError)):
             async for _ in self.client.fs.read_stream(missing):
                 pass
@@ -335,15 +324,19 @@ class TestRelayLive(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_read_consumer_fails_cleanly_and_recovers(self):
         path = self.new_path("slow-reader")
-        payload = random.Random(5001).randbytes(32 * 1024 * 1024)
+        # 附加 1 字节，避免与服务端聚合块或本地队列容量恰好对齐；
+        # 本例验证的是背压断流，不能在队列未溢出时正常 EOF。
+        payload = random.Random(5001).randbytes(32 * 1024 * 1024 + 1)
         await self.client.fs.write_stream(path, [payload], block_size=64 * 1024)
 
         stream = self.client.fs.read_stream(path, block_size=64 * 1024)
         self.assertTrue(await stream.__anext__())
-        await asyncio.sleep(2)
+        # 完全停读可能先触发传输层背压，使队列永远等不到下一块；
+        # 持续慢速消费则让生产者稳定超过消费者，覆盖真实客户端溢出路径。
         with self.assertRaisesRegex(FileSystemError, "too slow"):
             while True:
                 await stream.__anext__()
+                await asyncio.sleep(0.05)
         await stream.aclose()
 
         await self.control_probe()
@@ -499,25 +492,6 @@ class TestRelayLive(unittest.IsolatedAsyncioTestCase):
         output = b"".join(chunks)
         self.assertIn(b"relay-restart-process-19", output)
         await self.wait_control_ready()
-        await self.control_probe()
-
-    async def test_relay_restart_during_resumable_write(self):
-        self.require_fault_command()
-        path = self.new_path("restart-resumable-write")
-        payload = random.Random(5501).randbytes(64 * 1024 * 1024 + 31)
-        writer = asyncio.create_task(
-            self.client.fs.write_stream_resumable(
-                path,
-                payload,
-                block_size=64 * 1024,
-                max_resume_attempts=8,
-            )
-        )
-        await asyncio.sleep(0.1)
-        await self.inject_fault()
-        total = await asyncio.wait_for(writer, timeout=180)
-        self.assertEqual(total, len(payload))
-        self.assertEqual(await self.read_all(path, block_size=64 * 1024), payload)
         await self.control_probe()
 
     async def test_relay_restart_read_stream_fails_loudly_then_reopens(self):

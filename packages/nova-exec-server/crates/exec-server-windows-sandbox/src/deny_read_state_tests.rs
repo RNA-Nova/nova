@@ -324,6 +324,8 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
     unsafe { crate::acl::add_deny_read_ace(&historical, sid.as_ptr()) }?;
 
     for desired in [&first, &first, &second, &second] {
+        let expected =
+            crate::deny_read_acl::plan_deny_read_acl_paths(std::slice::from_ref(desired))?;
         let applied = unsafe {
             sync_persistent_deny_read_acls(
                 temp.path(),
@@ -332,11 +334,11 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
                 sid.as_ptr(),
             )
         }?;
-        assert_eq!(applied, vec![desired.clone()]);
+        assert_eq!(applied, expected);
         let state = load_state(&path)?;
         assert_eq!(
             state.principals,
-            BTreeMap::from([(sid_string.to_owned(), vec![desired.clone()])])
+            BTreeMap::from([(sid_string.to_owned(), expected)])
         );
     }
     // Recovery must preserve both unknown historical denies and the current profile.

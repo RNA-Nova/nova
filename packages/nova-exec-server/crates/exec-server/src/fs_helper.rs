@@ -52,8 +52,7 @@ pub const NOVA_EXEC_SERVER_FS_HELPER_ARG1: &str = "--nova-run-as-fs-helper";
 
 /// fs helper IPC 协议版本（nova 自有——helper 与 executor 是同一二进制，版本
 /// 天然同步；常量只为审计与将来漂移检查留档）：1 = 初版（一次性请求 + 长命
-/// 写流管道）；2 = v1.12 长命写流管道拆除（writeStream 收编句柄族底层），
-/// `FsHelperOpenParams.mode` 换 `OpenMode` 并补 `resume`（不截断写打开）。
+/// 写流管道）；2 = 长命写流管道拆除，开门统一为 `OpenMode`（read/replace）。
 #[allow(dead_code)] // 留档常量（测试钉值在 fs_helper.rs:482）
 pub(crate) const FS_HELPER_IPC_PROTOCOL_VERSION: u32 = 2;
 
@@ -88,8 +87,7 @@ pub(crate) enum FsHelperRequest {
 /// 不复用 FsReadFileParams，去掉开门用不到的 read 选项）。
 ///
 /// `mode` 为 nova 自有 `OpenMode`（helper IPC 是我们自己的协议，不受线上
-/// fs/open 的 FsOpenMode 约束）：`read`/`replace` 与线上一致；`resume`
-/// 不截断写打开——fs/writeStream 的 offset 续传在沙箱内开门用（v1.12）。
+/// fs/open 的 FsOpenMode 约束）：`read`/`replace` 与线上一致。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FsHelperOpenParams {

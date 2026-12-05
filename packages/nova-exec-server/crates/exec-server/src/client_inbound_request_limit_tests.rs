@@ -1,7 +1,6 @@
 use nova_exec_server_protocol::EXEC_CLOSED_METHOD;
 use nova_exec_server_protocol::EXEC_EXITED_METHOD;
 use nova_exec_server_protocol::EXEC_OUTPUT_DELTA_METHOD;
-use nova_exec_server_protocol::FS_READ_STREAM_CHUNK_METHOD;
 use nova_exec_server_protocol::HTTP_REQUEST_BODY_DELTA_METHOD;
 use nova_exec_server_protocol::HttpRequestBodyDeltaNotification;
 use nova_exec_server_protocol::JSONRPCMessage;
@@ -9,9 +8,7 @@ use nova_exec_server_protocol::MAX_HTTP_BODY_DELTA_BYTES;
 
 use super::MAX_CLIENT_INBOUND_NOTIFICATION_LEN;
 use super::MAX_CLIENT_INBOUND_REQUEST_LEN;
-use super::MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN;
 use super::client_inbound_message_exceeded_limit;
-use crate::file_handle::MAX_READ_STREAM_BLOCK_SIZE;
 
 #[test]
 fn rejects_oversized_request_hidden_in_raw_value_wrapper() {
@@ -114,50 +111,5 @@ fn preserves_oversized_responses() {
             MAX_CLIENT_INBOUND_REQUEST_LEN,
         ),
         None
-    );
-}
-
-#[test]
-fn fs_read_stream_chunks_use_the_nova_data_plane_limit() {
-    // nova 扩展数据面：fs/readStream/chunk 按协议最大块（4 MiB 解码）放宽，
-    // 不被上游 2 MiB 通用数据面阈值误杀（回归：限流移植曾挂起流式读测试）。
-    let max_block_notification = serde_json::to_vec(&serde_json::json!({
-        "method": FS_READ_STREAM_CHUNK_METHOD,
-        "params": nova_exec_server_protocol::FsReadStreamChunkNotification {
-            handle_id: "handle".to_string(),
-            seq: 1,
-            chunk: vec![0u8; MAX_READ_STREAM_BLOCK_SIZE].into(),
-            eof: false,
-        },
-    }))
-    .expect("read stream chunk should serialize");
-    let message = serde_json::from_slice::<JSONRPCMessage>(&max_block_notification);
-    assert_eq!(
-        client_inbound_message_exceeded_limit(
-            message.as_ref(),
-            max_block_notification.len(),
-            MAX_CLIENT_INBOUND_REQUEST_LEN,
-        ),
-        None
-    );
-
-    let oversized_notification = serde_json::to_vec(&serde_json::json!({
-        "method": FS_READ_STREAM_CHUNK_METHOD,
-        "params": nova_exec_server_protocol::FsReadStreamChunkNotification {
-            handle_id: "handle".to_string(),
-            seq: 2,
-            chunk: vec![0u8; MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN].into(),
-            eof: false,
-        },
-    }))
-    .expect("oversized read stream chunk should serialize");
-    let message = serde_json::from_slice::<JSONRPCMessage>(&oversized_notification);
-    assert_eq!(
-        client_inbound_message_exceeded_limit(
-            message.as_ref(),
-            oversized_notification.len(),
-            MAX_CLIENT_INBOUND_REQUEST_LEN,
-        ),
-        Some(MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN)
     );
 }

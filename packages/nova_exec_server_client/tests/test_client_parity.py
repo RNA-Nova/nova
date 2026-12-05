@@ -37,7 +37,11 @@ from nova_exec_server_client import client as client_module
 
 FAKE_SERVER = str(Path(__file__).parent / "fake_executor_server.py")
 
-INIT_OK = {"sessionId": "fake-session", "protocolVersion": "1.13"}
+INIT_OK = {
+    "sessionId": "fake-session",
+    "protocolVersion": "2.0",
+    "environmentInfo": {"shell": {"name": "zsh", "path": "/bin/zsh"}},
+}
 
 FAST = ReconnectStrategy(interval=0.01, timeout=2.0)
 
@@ -174,7 +178,7 @@ async def test_missing_protocol_version_allowed():
 async def test_incompatible_major_version_rejected():
     """major 不等仍拒绝（检查未被空串放行吞掉）"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "3.0"}}
     )
     client = ExecutorClient(transport=transport)
     with pytest.raises(ProtocolError, match="协议版本不兼容"):

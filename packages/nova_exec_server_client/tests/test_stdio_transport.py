@@ -10,7 +10,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from nova_exec_server_client import (
     NETWORK_POLICY_REQUEST,
     ConnectionError,
@@ -217,7 +216,7 @@ async def test_client_rejects_incompatible_protocol_version():
     from nova_exec_server_client import ExecutorClient
 
     client = ExecutorClient(
-        transport=make_transport(env={"FAKE_PROTOCOL_VERSION": "2.0"})
+        transport=make_transport(env={"FAKE_PROTOCOL_VERSION": "3.0"})
     )
     with pytest.raises(ProtocolError, match="协议版本不兼容"):
         await client.connect()
@@ -425,41 +424,6 @@ async def test_data_plane_notification_bypasses_request_limit():
             },
         )
         for _ in range(100):
-            if received:
-                break
-            await asyncio.sleep(0.02)
-        assert received and received[0]["params"]["data"] == padding
-        assert transport.is_connected
-    finally:
-        await transport.disconnect()
-
-
-@pytest.mark.asyncio
-async def test_read_stream_chunk_notification_bypasses_notification_limit():
-    """fs/readStream/chunk 独享 8MiB 档：>2MiB 的块通知照常送达（nova 扩展
-    豁免点，对位 Rust MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN）"""
-    transport = make_transport()
-    received: list[dict] = []
-
-    async def handler(msg: dict) -> None:
-        received.append(msg)
-
-    transport.on_notification(handler)
-    await transport.connect()
-    try:
-        padding = "x" * (3 * 1024 * 1024)
-        await transport.send_request(
-            "pushraw",
-            {
-                "messages": [
-                    {
-                        "method": "fs/readStream/chunk",
-                        "params": {"streamId": "s1", "seq": 1, "data": padding},
-                    }
-                ]
-            },
-        )
-        for _ in range(200):
             if received:
                 break
             await asyncio.sleep(0.02)

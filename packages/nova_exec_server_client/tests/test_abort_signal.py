@@ -3,8 +3,6 @@ docs/crosscutting/concurrency.md（取消原语族/完成优先/死因分型）�
 
 - transport 层：send_request 在飞 signal → AbortedError + pending 表即清 +
   在飞槽归还；预触发信号快失败不发请求；完成优先竞速（同刻就绪返回结果）；
-- fs 层：read_stream 消费中 signal → AbortedError + 路由注销 + fs/close
-  收摊（收摊纪律不破）；
 - process/start 门控：AbortedError 臂——回执已失，后台 RPC 落定后按取消
   分支调度 terminate 清理（对位 test_client_parity 的 cancel 测试形状）；
 - recovery：恢复等待（_await_transport）中 signal → AbortedError，恢复
@@ -20,7 +18,6 @@ docs/crosscutting/concurrency.md（取消原语族/完成优先/死因分型）�
 from __future__ import annotations
 
 import asyncio
-import base64
 
 import pytest
 from fake_transport import FakeTransport
@@ -28,11 +25,14 @@ from nova_async import AbortController, AbortedError
 from nova_exec_protocol import InitializeResponse
 
 from nova_exec_server_client import ExecutorClient, ReconnectStrategy
-from nova_exec_server_client.fs import FileSystemManager
 from nova_exec_server_client.recovery import ManagedTransport
 from nova_exec_server_client.transport import _JsonRpcTransport
 
-INIT_OK = {"sessionId": "fake-session", "protocolVersion": "1.13"}
+INIT_OK = {
+    "sessionId": "fake-session",
+    "protocolVersion": "2.0",
+    "environmentInfo": {"shell": {"name": "zsh", "path": "/bin/zsh"}},
+}
 
 
 class MemTransport(_JsonRpcTransport):
@@ -124,79 +124,6 @@ async def test_send_request_timeout_still_maps_to_timeout_error():
         await transport.send_request("fs/readFile", signal=controller.signal)
     assert controller.signal.aborted is False
     assert transport._pending == {}
-
-
-# ---------------------------------------------------------------------------
-# fs 层：read_stream 消费中取消（queue.get 竞速）
-# ---------------------------------------------------------------------------
-
-
-def _chunk_msg(handle: str, seq: int, data: bytes, eof: bool = False) -> dict:
-    return {
-        "method": "fs/readStream/chunk",
-        "params": {
-            "handleId": handle,
-            "seq": seq,
-            "chunk": base64.b64encode(data).decode(),
-            "eof": eof,
-        },
-    }
-
-
-@pytest.mark.asyncio
-async def test_read_stream_aborted_mid_consume_cleans_up():
-    """read_stream 消费中 signal → AbortedError；路由注销 + 未收摊路径补
-    fs/close（对位 Rust PushReadRegistration::drop 的收摊纪律不破）"""
-    transport = FakeTransport({"fs/readStream": {"handleId": "any", "totalSize": 10}})
-    fs = FileSystemManager(transport)
-    controller = AbortController()
-
-    agen = fs.read_stream("file:///tmp/x", signal=controller.signal)
-    first = asyncio.create_task(agen.__anext__())
-    for _ in range(100):
-        if transport.requests:
-            break
-        await asyncio.sleep(0.01)
-    assert transport.requests, "fs/readStream 请求未发出"
-    handle_id = transport.requests[0][1]["handleId"]
-
-    await transport.handlers[0](_chunk_msg(handle_id, 0, b"ab"))
-    assert await first == b"ab"
-
-    # 第二块进入 queue.get 竞速等待后触发 signal
-    second = asyncio.create_task(agen.__anext__())
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    controller.abort()
-    with pytest.raises(AbortedError):
-        await second
-
-    assert handle_id not in fs._router._streams  # 路由注销
-    # 未收摊路径：best-effort fs/close（即发即忘——死线轮询其落地）
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + 5.0
-    close_requests = [r for r in transport.requests if r[0] == "fs/close"]
-    while not close_requests:
-        assert loop.time() < deadline, "fs/close 收摊任务 5s 内未落地"
-        await asyncio.sleep(0.01)
-        close_requests = [r for r in transport.requests if r[0] == "fs/close"]
-    assert close_requests == [("fs/close", {"handleId": handle_id}, None)]
-
-
-@pytest.mark.asyncio
-async def test_read_stream_pre_aborted_sends_nothing():
-    """预触发信号：开流请求不发（举旗点在传输层——用真基类 MemTransport
-    才经 throw_if_aborted 快失败），路由不残留"""
-    transport = MemTransport()
-    fs = FileSystemManager(transport)
-    controller = AbortController()
-    controller.abort()
-
-    with pytest.raises(AbortedError):
-        async for _ in fs.read_stream("file:///tmp/x", signal=controller.signal):
-            pass
-    assert transport.sent == []
-    assert fs._router._streams == {}
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +257,7 @@ async def test_signal_interrupts_recovery_wait():
         transport = GatedConnectTransport(
             gate,
             {
-                "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"},
+                "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
                 "environment/info": {"environmentId": "env-1"},
             },
         )

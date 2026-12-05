@@ -7,14 +7,16 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import unquote, urlparse
 
-from nova_async import AbortSignal
+from nova_async import AbortSignal, await_with_signal
 from nova_exec_protocol import (
     PROCESS_READ,
     PROCESS_SIGNAL,
     PROCESS_START,
     PROCESS_TERMINATE,
     PROCESS_WRITE,
+    EnvironmentInfo,
     ExecEnvPolicy,
     ExecMetadata,
     FileSystemSandboxContext,
@@ -32,7 +34,7 @@ from nova_exec_protocol import (
     ShellSnapshotRequest,
 )
 
-from .errors import ProcessError
+from .errors import ProcessError, ProtocolError
 from .recovery import is_transport_class_error
 from .transport import Transport, _signal_kwarg
 
@@ -52,6 +54,8 @@ class ProcessOutput:
     failure: str | None = None
     #: 退出是否因沙箱拒绝（exited=True 时有意义）
     sandbox_denied: bool = False
+    #: 服务端输出的下一游标；句柄轮询用它保证每次只读增量。
+    next_seq: int = 0
 
 
 def _policy_decision_timeout(network_proxy: Any) -> float | None:
@@ -71,6 +75,64 @@ def _policy_decision_timeout(network_proxy: Any) -> float | None:
     return raw / 1000.0
 
 
+def _is_windows_environment(info: EnvironmentInfo) -> bool:
+    if info.platform_os == "windows":
+        return True
+    for directory in info.prepend_path_dirs:
+        parsed = urlparse(directory)
+        if parsed.netloc:
+            return True
+        if (
+            parsed.path.startswith("/")
+            and len(parsed.path) >= 3
+            and parsed.path[1].isalpha()
+            and parsed.path[2] == ":"
+        ):
+            return True
+    return False
+
+
+def _native_path_from_uri(directory: str, *, windows: bool) -> str:
+    """把 executor 的 file URI 转成执行机 PATH 可接受的原生路径。"""
+    parsed = urlparse(directory)
+    if parsed.scheme != "file":
+        raise ProtocolError(f"prependPathDirs entry is not a file URI: {directory}")
+    path = unquote(parsed.path)
+    if not path or "\x00" in path:
+        raise ProtocolError(f"invalid prependPathDirs entry: {directory}")
+    if not windows:
+        return path
+    if parsed.netloc:
+        path = f"//{parsed.netloc}{path}"
+    elif (
+        path.startswith("/") and len(path) >= 3 and path[1].isalpha() and path[2] == ":"
+    ):
+        path = path[1:]
+    return path.replace("/", "\\")
+
+
+def _merge_prepend_path_dirs(
+    env: dict[str, str], info: EnvironmentInfo
+) -> dict[str, str]:
+    """按执行端声明顺序去重 prepend，并保留调用方其他环境变量。"""
+    if not info.prepend_path_dirs:
+        return env
+    windows = _is_windows_environment(info)
+    native_dirs = [
+        _native_path_from_uri(directory, windows=windows)
+        for directory in info.prepend_path_dirs
+    ]
+    separator = ";" if windows else ":"
+    path_key = next((key for key in env if key.lower() == "path"), "PATH")
+    current = env.get(path_key, "")
+    entries = current.split(separator) if current else []
+    prefix: list[str] = []
+    for directory in native_dirs:
+        if directory not in entries and directory not in prefix:
+            prefix.append(directory)
+    return {**env, path_key: separator.join([*prefix, *entries])}
+
+
 @dataclass
 class ProcessHandle:
     """进程句柄（各方法的 `signal` 为取消词汇：透传到底层 RPC 的响应等待，
@@ -78,18 +140,30 @@ class ProcessHandle:
 
     process_id: str
     client: ProcessManager
+    _after_seq: int | None = None
 
     async def read(
         self,
-        wait_ms: int = 1000,
+        wait_ms: int = 0,
         max_bytes: int | None = None,
         *,
         signal: AbortSignal | None = None,
     ) -> ProcessOutput:
-        """读取进程输出"""
-        return await self.client.read(
-            self.process_id, wait_ms=wait_ms, max_bytes=max_bytes, signal=signal
+        """读取进程输出的增量；游标随句柄推进，避免重复回放已读内容。
+
+        缺省 `wait_ms=0`：立即返回当前保留输出，与 codex 的即时补拉语义一致。
+        """
+        response = await self.client.read(
+            self.process_id,
+            wait_ms=wait_ms,
+            max_bytes=max_bytes,
+            after_seq=self._after_seq,
+            signal=signal,
         )
+        # 服务端过滤条件是 chunk.seq > afterSeq；nextSeq 指向下一块，须减一
+        # 转成最后已读序号，否则会把紧随其后的新块跳过去。
+        self._after_seq = max(0, response.next_seq - 1)
+        return response
 
     async def write(self, data: bytes, *, signal: AbortSignal | None = None) -> None:
         """写入进程 stdin"""
@@ -148,10 +222,15 @@ class ProcessManager:
     """
 
     def __init__(
-        self, transport: Transport, *, control: ManagedTransport | None = None
+        self,
+        transport: Transport,
+        *,
+        control: ManagedTransport | None = None,
+        environment_info: Callable[[], Awaitable[EnvironmentInfo]] | None = None,
     ):
         self._transport = transport
         self._control = control
+        self._environment_info_provider = environment_info
         #: 活进程登记表（对位 Rust Inner.sessions 会话表——本客户端起的
         #: 活进程）：process_id → 裁决回调时限覆盖（秒，来自 start
         #: networkProxy 的 policyDecisionTimeoutMs；None = 回退全局时限）。
@@ -163,6 +242,14 @@ class ProcessManager:
     def live_processes(self) -> dict[str, float | None]:
         """活进程登记表（网络裁决的会话表查找用——读 membership/时限覆盖）"""
         return self._live_processes
+
+    async def _with_prepend_path_dirs(
+        self, env: dict[str, str], signal: AbortSignal | None
+    ) -> dict[str, str]:
+        if self._environment_info_provider is None:
+            return env
+        info = await await_with_signal(self._environment_info_provider(), signal)
+        return _merge_prepend_path_dirs(env, info)
 
     async def start(
         self,
@@ -199,7 +286,10 @@ class ProcessManager:
         """
         if not argv:
             raise ProcessError("argv cannot be empty")
+        if signal is not None:
+            signal.throw_if_aborted()
 
+        env = await self._with_prepend_path_dirs(env or {}, signal)
         params = ProcessStartParams(
             processId=process_id or f"proc-{uuid.uuid4().hex}",
             metadata=metadata,
@@ -276,7 +366,7 @@ class ProcessManager:
     async def read(
         self,
         process_id: str,
-        wait_ms: int = 1000,
+        wait_ms: int = 0,
         max_bytes: int | None = None,
         after_seq: int | None = None,
         *,
@@ -302,6 +392,7 @@ class ProcessManager:
             closed=response.closed,
             failure=response.failure,
             sandbox_denied=response.sandbox_denied,
+            next_seq=response.next_seq,
         )
 
     async def iter_output(

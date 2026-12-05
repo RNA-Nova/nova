@@ -8,12 +8,15 @@
 //! 本 crate 的 build.rs 注入 `NOVA_EXEC_SERVER_BUILD_TARGET`，commit 读同一
 //! `STABLE_GIT_COMMIT` 盖戳变量；`build_id` 算法与锚点逐字一致。
 
+use std::io;
 use std::sync::LazyLock;
 
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::install_context::InstallContext;
 use crate::protocol::EnvironmentInfo;
+use nova_exec_server_utils_path_uri::PathUri;
 
 /// 对位锚点 `BuildInfo` 的盖戳来源：构建环境供给 STABLE_GIT_COMMIT；未盖戳
 /// （含 cargo 开发构建）为 "dev"——非 40 位十六进制，build_id 因此返回 None。
@@ -25,10 +28,28 @@ const BUILD_COMMIT: &str = match option_env!("STABLE_GIT_COMMIT") {
 pub(super) static PROVIDER_ID: LazyLock<Option<String>> =
     LazyLock::new(|| build_id(BUILD_COMMIT, env!("NOVA_EXEC_SERVER_BUILD_TARGET")));
 
+static INSTALL_CONTEXT: LazyLock<io::Result<InstallContext>> =
+    LazyLock::new(InstallContext::current);
+
+pub(super) fn validate_install_context() -> io::Result<()> {
+    match &*INSTALL_CONTEXT {
+        Ok(_) => Ok(()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    }
+}
+
 pub(super) fn local_environment_info() -> EnvironmentInfo {
     EnvironmentInfo {
         provider_id: PROVIDER_ID.clone(),
+        prepend_path_dirs: prepend_path_dirs().expect("invalid exec-server installation layout"),
         ..super::release_version::local_environment_info()
+    }
+}
+
+fn prepend_path_dirs() -> io::Result<Vec<PathUri>> {
+    match &*INSTALL_CONTEXT {
+        Ok(context) => context.prepend_path_dirs(),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
     }
 }
 

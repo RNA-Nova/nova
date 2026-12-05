@@ -71,8 +71,7 @@ struct Cli {
     /// 服务端共享状态不再被并发摸，无需维护"先查后做"审计纪律；
     /// 长命令/流传输本就后台异步执行不受影响（实测薄 handler 下与并发无差）。
     /// 显式调大仅用于"慢 handler + 并行调用"场景（如大 fs/readFile 整读时
-    /// 不堵整轮——实测该组合下并发快 150x）；并发模式的安全由句柄表
-    /// per-id 在飞预约等防线承载。
+    /// 不堵整轮——实测该组合下并发快 150x）。
     /// （对位 codex exec_server_command.rs：旗标名 `--concurrent-requests`，
     /// 直接以 RequestDispatchMode 的 FromStr 解析——0 经 NonZeroUsize 报错、
     /// 超 Semaphore::MAX_PERMITS 钳到上限）。
@@ -419,18 +418,10 @@ struct RegistryEnrollment {
 }
 
 fn read_registry_enrollment(path: &std::path::Path) -> Result<String> {
-    let contents = std::fs::read(path).with_context(|| {
-        format!(
-            "failed to read registry enrollment {}",
-            path.display()
-        )
-    })?;
-    let enrollment: RegistryEnrollment = serde_json::from_slice(&contents).with_context(|| {
-        format!(
-            "failed to parse registry enrollment {}",
-            path.display()
-        )
-    })?;
+    let contents = std::fs::read(path)
+        .with_context(|| format!("failed to read registry enrollment {}", path.display()))?;
+    let enrollment: RegistryEnrollment = serde_json::from_slice(&contents)
+        .with_context(|| format!("failed to parse registry enrollment {}", path.display()))?;
     anyhow::ensure!(
         !enrollment.node_token.trim().is_empty(),
         "registry enrollment {} has an empty node_token",

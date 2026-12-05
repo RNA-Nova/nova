@@ -113,10 +113,8 @@ impl LocalFileSystem {
 impl LocalFileSystem {
     /// fs/open 的开门入口（对位 codex c39bfa4c8f `open_file(path, mode, sandbox)`）：
     /// 沙箱判别按打开模式分流——Read 看读权限档（should_read_from_sandbox），
-    /// Replace/Resume 看写权限档（should_write_into_sandbox，全盘整读不豁免写
+    /// Replace 看写权限档（should_write_into_sandbox，全盘整读不豁免写
     /// 执法）；需要沙箱时经一次性 helper 在沙箱内开门并把 fd/handle 传回本进程。
-    /// `Resume`（nova 自有，v1.12）：不截断写打开——fs/writeStream 的 offset
-    /// 续传用，沙箱分流与写打开同一姿态。
     pub(crate) async fn open_file(
         &self,
         path: &PathUri,
@@ -129,7 +127,7 @@ impl LocalFileSystem {
             sandbox.validate_file_system_paths_for_current_host()?;
             let needs_sandbox = match mode {
                 OpenMode::Read => sandbox.should_read_from_sandbox(),
-                OpenMode::Replace | OpenMode::Resume => sandbox.should_write_into_sandbox(),
+                OpenMode::Replace => sandbox.should_write_into_sandbox(),
             };
             if needs_sandbox {
                 return self.sandboxed()?.open_file(path, mode, Some(sandbox)).await;
@@ -157,7 +155,6 @@ impl LocalFileSystem {
         file_system.read_file(path, options, sandbox).await
     }
 
-    /// fs/readStream（nova 自有通道）按同一纪律走读权限档分流。
     async fn read_file_stream(
         &self,
         path: &PathUri,
@@ -554,7 +551,7 @@ impl ExecutorFileSystem for UnsandboxedFileSystem {
 
 impl DirectFileSystem {
     /// 直开读句柄（对位 codex `DirectFileSystem::open_file`——恒 Read 模式；
-    /// 写方向句柄由 fs/open replace 与 fs/writeStream 经 `LocalFileSystem::open_file`
+    /// 写方向句柄由 fs/open replace 经 `LocalFileSystem::open_file`
     /// 直落 `regular_file::open`）。
     pub(crate) async fn open_file(
         &self,

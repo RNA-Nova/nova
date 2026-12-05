@@ -4,7 +4,6 @@ import asyncio
 
 import pytest
 from fake_transport import FakeTransport
-
 from nova_exec_server_client import (
     NETWORK_POLICY_DECISION,
     ExecutorClient,
@@ -57,7 +56,7 @@ async def test_environment_info_piggybacked_by_initialize_is_cached():
         {
             "initialize": {
                 "sessionId": "fake-session",
-                "protocolVersion": "1.0",
+                "protocolVersion": "2.0",
                 "environmentInfo": ENVIRONMENT_INFO_PAYLOAD,
             },
         }
@@ -81,7 +80,7 @@ async def test_environment_info_legacy_server_falls_back_once_and_caches():
     """旧服务端未捎带：首个调用回退一次 environment/info，此后读缓存"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.0"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environment/info": ENVIRONMENT_INFO_PAYLOAD,
         }
     )
@@ -103,7 +102,7 @@ async def test_read_environment_config():
     """read_environment_config 发 environmentConfig/read 并解析层栈响应"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environmentConfig/read": {
                 "userHomeDir": "file:///home/u",
                 "executorHomeDir": "file:///home/u/.nova/exec-server",
@@ -159,7 +158,7 @@ async def test_refresh_connects_fresh_session_and_retires_old():
             {
                 "initialize": {
                     "sessionId": f"session-{len(made)}",
-                    "protocolVersion": "1.0",
+                    "protocolVersion": "2.0",
                 },
                 "environment/status": {"status": "ready"},
             }
@@ -199,7 +198,7 @@ async def test_refresh_failure_leaves_disconnected_and_later_connect_retries():
                 {
                     "initialize": {
                         "sessionId": f"session-{len(made)}",
-                        "protocolVersion": "1.0",
+                        "protocolVersion": "2.0",
                     },
                     "environment/status": {"status": "ready"},
                 }
@@ -228,7 +227,7 @@ async def test_force_environment_info_bypasses_cache():
     environment_info 依旧缓存，force 每次都发请求"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.0"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environment/info": ENVIRONMENT_INFO_PAYLOAD,
         }
     )
@@ -266,7 +265,7 @@ def make_probe_factory(sink: list[FakeTransport]):
 
     def factory() -> FakeTransport:
         responses = {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environment/info": ENVIRONMENT_INFO_PAYLOAD,
         }
         transport = (
@@ -355,7 +354,7 @@ async def test_connections_two_resume_only_control_plane():
         # 控制面如实回到被 resume 的会话；数据面新会话
         session_id = "s-9" if not sink else f"session-{len(sink)}"
         transport = FakeTransport(
-            {"initialize": {"sessionId": session_id, "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": session_id, "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -391,7 +390,7 @@ async def test_refresh_failure_clears_environment_info_cache():
                 {
                     "initialize": {
                         "sessionId": f"session-{idx}",
-                        "protocolVersion": "1.0",
+                        "protocolVersion": "2.0",
                         "environmentInfo": ENVIRONMENT_INFO_PAYLOAD,
                     },
                     "environment/status": {"status": "ready"},
@@ -430,7 +429,7 @@ async def test_refresh_failure_retires_already_refreshed_channels():
                 {
                     "initialize": {
                         "sessionId": f"session-{idx}",
-                        "protocolVersion": "1.0",
+                        "protocolVersion": "2.0",
                     },
                     "environment/status": {"status": "ready"},
                 }
@@ -458,7 +457,7 @@ async def test_handshake_resume_mismatch_rejected_before_initialized():
     session 检查先于 notify）——违约即拒，不发 initialized 通知；
     recovery._install 的同款检查保留兜底"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "other-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "other-session", "protocolVersion": "2.0"}}
     )
     client = ExecutorClient(transport=transport, resume_session_id="s-9")
     with pytest.raises(ProtocolError, match="unexpected session"):
@@ -474,7 +473,7 @@ async def test_force_environment_info_sends_on_pinned_transport():
     连接池二次解析，恒落控制面对映代连接"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.0"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environment/info": ENVIRONMENT_INFO_PAYLOAD,
         }
     )
@@ -497,7 +496,7 @@ async def test_policy_decision_subscription_skips_malformed_and_fails_on_channel
     let Ok(params) = ... else 丢弃分支）；fail_channel 合成终态事件
     （{"error": message} 形态）→ TransportError 终止迭代而非干等"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     client = ExecutorClient(transport=transport)
     await client.connect()
@@ -535,7 +534,7 @@ async def test_try_begin_rejects_dead_transport():
     """准入查 is_connected（域3-B6，对位 begin_process_start 的
     expected.is_disconnected()）：底层已死而断线回调未至的窗口不予准入"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     client = ExecutorClient(transport=transport)
     await client.connect()
@@ -554,7 +553,7 @@ async def test_read_environment_config_normalizes_cwd_to_file_url():
     （保留集外字符百分号编码）；已是 file:// 前缀的原样透传"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "environmentConfig/read": {
                 "userHomeDir": "file:///home/u",
                 "executorHomeDir": "file:///home/u/.nova/exec-server",
@@ -580,7 +579,7 @@ async def test_http_stream_empty_error_string_is_terminal():
     （is not None——空串也判错，与 fs 侧同形）"""
     transport = FakeTransport(
         {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"},
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"},
             "http/request": {"status": 200, "headers": [], "bodyBase64": ""},
         }
     )

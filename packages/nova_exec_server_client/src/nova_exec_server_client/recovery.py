@@ -525,8 +525,7 @@ class ManagedTransport:
         """按策略重建传输 + resume 握手（对位 Rust Inner.recover）
 
         恢复开始即清扫该通道在途推送工作（对位 Rust recover 起手
-        fail_all_http_body_streams）：fs 读流句柄服务端断连即 close_all、
-        http/policy 推送随旧连接死亡——恢复成功也不会续流（resume 只对
+        fail_all_http_body_streams）：http/policy 推送随旧连接死亡——恢复成功也不会续流（resume 只对
         process 重挂通知通道），故消费者必须立即收终态失败而非干等。
         """
         self._fail_in_flight_work(disconnect_message)

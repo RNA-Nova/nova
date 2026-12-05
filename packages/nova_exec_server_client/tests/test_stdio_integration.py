@@ -14,7 +14,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-
 from nova_exec_server_client import ExecutorClient, ProcessError
 
 _REPO_TARGET = (
@@ -97,7 +96,7 @@ async def test_stdio_process_stdin_write():
 
 @pytest.mark.asyncio
 async def test_stdio_write_stream_roundtrip():
-    """fs/writeStream 全链路：分片推流写盘 → readFile 校验 → readStream 回读"""
+    """流式写读全链路：writeBlock 逐块写盘 → readFile 校验 → readBlock 回读。"""
     async with make_client() as client:
         test_path = "file:///tmp/nova-exec-server-client-wstream.bin"
         # 1.5MB 随机数据，block_size 64KB → 24 块
@@ -135,42 +134,6 @@ async def test_stdio_write_stream_zero_bytes():
             assert await client.fs.read_file(test_path) == b""
         finally:
             await client.fs.remove(test_path)
-
-
-@pytest.mark.asyncio
-async def test_stdio_write_stream_out_of_order_surfaces_at_done():
-    """服务端 seq 校验：乱序错误在 done 回报，且半成品留在盘上。
-
-    对位 Rust file_system_handler.rs `write_stream_out_of_order_chunk_fails_done_and_keeps_partial_file`
-    与 PROTOCOL.md 的 v1.12 中断语义翻转：中止/失败不再删半成品。乱序块本身
-    不落盘（file_handle.rs 违规即记终态、跳过写入），开句柄时创建的空文件
-    留在盘上（本例"半成品"即 0 字节文件）。
-
-    客户端 write_stream 自身保证顺序，这里直接手发协议流量模拟乱序。
-    """
-    from nova_exec_server_client import ProtocolError
-
-    async with make_client() as client:
-        test_path = "file:///tmp/nova-exec-server-client-wstream-oops.bin"
-        native_path = Path("/tmp/nova-exec-server-client-wstream-oops.bin")
-        transport = client.transport  # 单连接：控制面即全部
-        try:
-            await transport.send_request(
-                "fs/writeStream", {"handleId": "oops", "path": test_path}
-            )
-            await transport.send_notification(
-                "fs/writeStream/chunk",
-                {"handleId": "oops", "seq": 1, "chunk": "YWI=", "eof": True},
-            )
-            with pytest.raises(ProtocolError, match="expected seq 0, got 1"):
-                await transport.send_request(
-                    "fs/writeStream/done", {"handleId": "oops"}
-                )
-            # v1.12 翻转：失败不删半成品——文件留盘（乱序块未落盘，内容为空）
-            assert native_path.exists()
-            assert native_path.read_bytes() == b""
-        finally:
-            native_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio

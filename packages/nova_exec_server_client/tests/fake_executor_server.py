@@ -84,7 +84,7 @@ def main() -> None:
             initialized = True
             result = {
                 "sessionId": "fake-session",
-                "protocolVersion": os.environ.get("FAKE_PROTOCOL_VERSION", "1.0"),
+                "protocolVersion": os.environ.get("FAKE_PROTOCOL_VERSION", "2.0"),
             }
         elif method == "echo":
             result = msg.get("params")

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use arc_swap::ArcSwapOption;
-use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use nova_exec_server_network_proxy::NetworkPolicyDecider;
@@ -77,16 +76,10 @@ use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
-use crate::protocol::FS_READ_STREAM_CHUNK_METHOD;
-use crate::protocol::FS_READ_STREAM_DONE_METHOD;
-use crate::protocol::FS_READ_STREAM_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
 use crate::protocol::FS_WALK_METHOD;
 use crate::protocol::FS_WRITE_BLOCK_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
-use crate::protocol::FS_WRITE_STREAM_CHUNK_METHOD;
-use crate::protocol::FS_WRITE_STREAM_DONE_METHOD;
-use crate::protocol::FS_WRITE_STREAM_METHOD;
 use crate::protocol::FsCanonicalizeParams;
 use crate::protocol::FsCanonicalizeResponse;
 use crate::protocol::FsCloseParams;
@@ -105,10 +98,6 @@ use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadDirectoryResponse;
 use crate::protocol::FsReadFileParams;
 use crate::protocol::FsReadFileResponse;
-use crate::protocol::FsReadStreamChunkNotification;
-use crate::protocol::FsReadStreamDoneNotification;
-use crate::protocol::FsReadStreamParams;
-use crate::protocol::FsReadStreamResponse;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsRemoveResponse;
 use crate::protocol::FsWalkParams;
@@ -117,11 +106,6 @@ use crate::protocol::FsWriteBlockParams;
 use crate::protocol::FsWriteBlockResponse;
 use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
-use crate::protocol::FsWriteStreamChunkNotification;
-use crate::protocol::FsWriteStreamDoneParams;
-use crate::protocol::FsWriteStreamDoneResponse;
-use crate::protocol::FsWriteStreamParams;
-use crate::protocol::FsWriteStreamResponse;
 use crate::protocol::HTTP_REQUEST_BODY_DELTA_METHOD;
 use crate::protocol::INITIALIZE_METHOD;
 use crate::protocol::INITIALIZED_METHOD;
@@ -139,7 +123,7 @@ use crate::protocol::SignalResponse;
 use crate::protocol::TerminateParams;
 use crate::protocol::TerminateResponse;
 // 对位 codex 841b5490b2：fs 发送侧统一经 Wire* 形状上线（policyContext 唯一
-// 承载策略目录）；readStream/writeStream 为 nova 自有通道，按同一纪律发送。
+// 承载策略目录）。
 use crate::protocol::WireExecParams;
 use crate::protocol::WireFsCanonicalizeParams;
 use crate::protocol::WireFsCopyParams;
@@ -148,11 +132,9 @@ use crate::protocol::WireFsGetMetadataParams;
 use crate::protocol::WireFsOpenParams;
 use crate::protocol::WireFsReadDirectoryParams;
 use crate::protocol::WireFsReadFileParams;
-use crate::protocol::WireFsReadStreamParams;
 use crate::protocol::WireFsRemoveParams;
 use crate::protocol::WireFsWalkParams;
 use crate::protocol::WireFsWriteFileParams;
-use crate::protocol::WireFsWriteStreamParams;
 use crate::protocol::WriteParams;
 use crate::protocol::WriteResponse;
 use crate::rpc::RpcCallError;
@@ -302,11 +284,6 @@ struct Inner {
     http_body_streams_write_lock: Mutex<()>,
     http_body_stream_byte_budget: Arc<Semaphore>,
     http_body_stream_next_id: AtomicU64,
-    // fs/readStream 的服务端推送与 exec 输出共享连接级通知通道：按客户端分配的
-    // handle_id 路由成独立的字节流。try_send 背压——慢消费者宁可断流也不阻塞
-    // 连接级通知分发（与 http_body_streams 同一纪律）。
-    fs_read_streams: ArcSwap<HashMap<String, mpsc::Sender<FsReadStreamEvent>>>,
-    fs_read_streams_write_lock: StdMutex<()>,
     // Keep admission shared while recovered transports finish older requests.
     rpc_inbound_request_slots: Arc<Semaphore>,
     session_id: OnceLock<String>,
@@ -1040,62 +1017,6 @@ impl ExecServerClient {
             .await
     }
 
-    /// 开启 fs/readStream 流式读：服务端随后经 `fs/readStream/chunk|done` 通知推送，
-    /// 推送由 [`Self::register_fs_read_stream`] 注册的路由表转成字节流。
-    pub async fn fs_read_stream(
-        &self,
-        params: FsReadStreamParams,
-    ) -> Result<FsReadStreamResponse, ExecServerError> {
-        self.call(FS_READ_STREAM_METHOD, &WireFsReadStreamParams::from(params))
-            .await
-    }
-
-    /// 开启 fs/writeStream 流式写（readStream 的方向反转）。
-    pub async fn fs_write_stream(
-        &self,
-        params: FsWriteStreamParams,
-    ) -> Result<FsWriteStreamResponse, ExecServerError> {
-        self.call(
-            FS_WRITE_STREAM_METHOD,
-            &WireFsWriteStreamParams::from(params),
-        )
-        .await
-    }
-
-    /// 推送一个 fs/writeStream 数据块（通知，无响应；seq 须严格连续）。
-    pub async fn fs_write_stream_chunk(
-        &self,
-        notification: FsWriteStreamChunkNotification,
-    ) -> Result<(), ExecServerError> {
-        let rpc_client = self.rpc_client().await?;
-        self.map_rpc_call_result(
-            rpc_client
-                .notify(FS_WRITE_STREAM_CHUNK_METHOD, &notification)
-                .await,
-        )
-    }
-
-    /// 收尾确认 fs/writeStream（eof 之后仍须调用；服务端确认实际落盘字节数）。
-    pub async fn fs_write_stream_done(
-        &self,
-        params: FsWriteStreamDoneParams,
-    ) -> Result<FsWriteStreamDoneResponse, ExecServerError> {
-        self.call(FS_WRITE_STREAM_DONE_METHOD, &params).await
-    }
-
-    /// 注册 fs/readStream 推送路由（发请求前调用，避免推送先于注册到达）。
-    pub(crate) fn register_fs_read_stream(
-        &self,
-        handle_id: String,
-    ) -> Result<mpsc::Receiver<FsReadStreamEvent>, ExecServerError> {
-        self.inner.register_fs_read_stream(handle_id)
-    }
-
-    /// 注销 fs/readStream 推送路由（流结束/放弃时调用，幂等）。
-    pub(crate) fn remove_fs_read_stream(&self, handle_id: &str) {
-        self.inner.remove_fs_read_stream(handle_id);
-    }
-
     // 对位 codex 39f4277087：client 侧 process_start span（process.id 经
     // trace_process_id 限长——遥测恢复批补漏的调用点）
     #[tracing::instrument(
@@ -1305,8 +1226,6 @@ impl ExecServerClient {
             http_body_streams_write_lock: Mutex::new(()),
             http_body_stream_byte_budget: Arc::new(Semaphore::new(MAX_QUEUED_HTTP_BODY_BYTES)),
             http_body_stream_next_id: AtomicU64::new(1),
-            fs_read_streams: ArcSwap::from_pointee(HashMap::new()),
-            fs_read_streams_write_lock: StdMutex::new(()),
             rpc_inbound_request_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SERVER_CALLS)),
             session_id,
             environment_info: OnceCell::new(),
@@ -1784,125 +1703,7 @@ impl Inner {
         self.sessions.store(Arc::new(HashMap::new()));
         drained_sessions
     }
-
-    fn register_fs_read_stream(
-        &self,
-        handle_id: String,
-    ) -> Result<mpsc::Receiver<FsReadStreamEvent>, ExecServerError> {
-        let _write_guard = self
-            .fs_read_streams_write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 与 insert_session 同理：连接已失败时注册的流永远收不到推送，直接报错。
-        if let Some(message) = self.failure_message() {
-            return Err(ExecServerError::Disconnected(message));
-        }
-        let streams = self.fs_read_streams.load();
-        if streams.contains_key(&handle_id) {
-            return Err(ExecServerError::Protocol(format!(
-                "fs/readStream handle already registered: {handle_id}"
-            )));
-        }
-        let (tx, rx) = mpsc::channel(FS_READ_STREAM_QUEUE_CAPACITY);
-        let mut next_streams = streams.as_ref().clone();
-        next_streams.insert(handle_id, tx);
-        self.fs_read_streams.store(Arc::new(next_streams));
-        Ok(rx)
-    }
-
-    /// 注销并取回发送端（调用方可在移除后继续推入终止事件）。
-    fn remove_fs_read_stream(&self, handle_id: &str) -> Option<mpsc::Sender<FsReadStreamEvent>> {
-        let _write_guard = self
-            .fs_read_streams_write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let streams = self.fs_read_streams.load();
-        if !streams.contains_key(handle_id) {
-            return None;
-        }
-        let mut next_streams = streams.as_ref().clone();
-        let removed = next_streams.remove(handle_id);
-        self.fs_read_streams.store(Arc::new(next_streams));
-        removed
-    }
-
-    fn deliver_fs_read_stream_chunk(&self, params: FsReadStreamChunkNotification) {
-        let Some(sender) = self.fs_read_streams.load().get(&params.handle_id).cloned() else {
-            // 未知句柄（流已结束/已放弃）——丢弃，不算错误。
-            debug!(
-                "ignoring fs/readStream chunk for unknown handle {}",
-                params.handle_id
-            );
-            return;
-        };
-        // try_send 背压：消费过慢宁可断流也不阻塞连接级通知分发；
-        // 断流表现为接收端看到通道关闭（UnexpectedEof）。
-        if sender
-            .try_send(FsReadStreamEvent::Chunk(Bytes::from(
-                params.chunk.into_inner(),
-            )))
-            .is_err()
-        {
-            self.remove_fs_read_stream(&params.handle_id);
-        }
-    }
-
-    fn finish_fs_read_stream(&self, params: FsReadStreamDoneNotification) {
-        let Some(sender) = self.remove_fs_read_stream(&params.handle_id) else {
-            debug!(
-                "ignoring fs/readStream done for unknown handle {}",
-                params.handle_id
-            );
-            return;
-        };
-        let event = match params.error {
-            Some(error) => FsReadStreamEvent::Failed(error),
-            None => FsReadStreamEvent::Done,
-        };
-        // 数据块的 try_send 背压纪律不变，但终止事件不许丢：每流恰好一个
-        //（路由已摘除，这是该流的唯一残余推送）——若被满队列挤丢，收齐数据
-        // 的流会以 UnexpectedEof 误终。满员时转异步 send 排队（接收端消失则
-        // send 即败返回，任务不滞留）。
-        match sender.try_send(event) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                tokio::spawn(async move {
-                    let _ = sender.send(event).await;
-                });
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-        }
-    }
-
-    fn fail_all_fs_read_streams(&self, message: String) {
-        let _write_guard = self
-            .fs_read_streams_write_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let streams = self.fs_read_streams.load();
-        let drained_senders: Vec<mpsc::Sender<FsReadStreamEvent>> =
-            streams.values().cloned().collect();
-        self.fs_read_streams.store(Arc::new(HashMap::new()));
-        drop(_write_guard);
-        for sender in drained_senders {
-            let _ = sender.try_send(FsReadStreamEvent::Failed(message.clone()));
-        }
-    }
 }
-
-/// fs/readStream 服务端推送经连接级路由转成的流项。
-#[derive(Debug)]
-pub(crate) enum FsReadStreamEvent {
-    /// 数据块
-    Chunk(Bytes),
-    /// 正常完成（`fs/readStream/done` 无 error）
-    Done,
-    /// 失败（done 携带 error，或连接断开时客户端合成）
-    Failed(String),
-}
-
-/// fs/readStream 推送的每流排队上限（块）：默认块 256KB 时约 8MB 缓冲。
-const FS_READ_STREAM_QUEUE_CAPACITY: usize = 32;
 
 fn disconnected_message(reason: Option<&str>) -> String {
     match reason {
@@ -1944,7 +1745,6 @@ fn fail_all_sessions(inner: &Arc<Inner>, message: String) {
 /// Fails all in-flight work that depends on the shared JSON-RPC transport.
 async fn fail_all_in_flight_work(inner: &Arc<Inner>, message: String) {
     fail_all_sessions(inner, message.clone());
-    inner.fail_all_fs_read_streams(message.clone());
     inner.fail_all_http_body_streams(message).await;
 }
 
@@ -2021,16 +1821,6 @@ async fn handle_server_notification(
             if !network_policy_audit::emit_network_policy_decision(context, &params) {
                 debug!("ignoring invalid exec-server network policy decision notification");
             }
-        }
-        FS_READ_STREAM_CHUNK_METHOD => {
-            let params: FsReadStreamChunkNotification =
-                serde_json::from_value(notification.params.unwrap_or(Value::Null))?;
-            inner.deliver_fs_read_stream_chunk(params);
-        }
-        FS_READ_STREAM_DONE_METHOD => {
-            let params: FsReadStreamDoneNotification =
-                serde_json::from_value(notification.params.unwrap_or(Value::Null))?;
-            inner.finish_fs_read_stream(params);
         }
         other => {
             debug!("ignoring unknown exec-server notification: {other}");
@@ -2124,16 +1914,6 @@ mod tests {
             .expect("json-rpc read should succeed")
             .expect("json-rpc connection should stay open");
         serde_json::from_str(&line).expect("json-rpc line should parse")
-    }
-
-    /// fs/stream 测试用的不透明路径负载：仅要求在目标平台是合法绝对路径
-    /// （windows 的 PathUri 不认 POSIX 风格的 `/tmp/...`）。
-    fn stream_fixture_path(file_name: &str) -> String {
-        if cfg!(windows) {
-            format!(r"C:\{file_name}")
-        } else {
-            format!("/tmp/{file_name}")
-        }
     }
 
     async fn write_jsonrpc_line<W>(writer: &mut W, message: JSONRPCMessage)
@@ -3612,36 +3392,8 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio::io::Lines;
 
-    use super::FsReadStreamEvent;
     use crate::protocol::ENVIRONMENT_INFO_METHOD;
     use crate::protocol::EnvironmentInfo;
-    use crate::protocol::FS_READ_STREAM_CHUNK_METHOD;
-    use crate::protocol::FS_READ_STREAM_DONE_METHOD;
-    use crate::protocol::FS_READ_STREAM_METHOD;
-    use crate::protocol::FS_WRITE_STREAM_CHUNK_METHOD;
-    use crate::protocol::FS_WRITE_STREAM_DONE_METHOD;
-    use crate::protocol::FS_WRITE_STREAM_METHOD;
-    use crate::protocol::FsReadStreamChunkNotification;
-    use crate::protocol::FsReadStreamDoneNotification;
-    use crate::protocol::FsReadStreamParams;
-    use crate::protocol::FsReadStreamResponse;
-    use crate::protocol::FsWriteStreamChunkNotification;
-    use crate::protocol::FsWriteStreamDoneParams;
-    use crate::protocol::FsWriteStreamDoneResponse;
-    use crate::protocol::FsWriteStreamParams;
-    use crate::protocol::FsWriteStreamResponse;
-
-    /// 起 fake stdio 服务端：先完成 initialize 握手，再把后续报文交给 `handle`
-    /// 闭包。返回 (已连接客户端, 服务端任务句柄)。
-    async fn connect_with_fake_server<F, Fut>(
-        handle: F,
-    ) -> (ExecServerClient, tokio::task::JoinHandle<()>)
-    where
-        F: FnOnce(Lines<BufReader<DuplexStream>>, DuplexStream) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send,
-    {
-        connect_with_fake_server_and_initialize_info(handle, /*environment_info*/ None).await
-    }
 
     /// 同 `connect_with_fake_server`，但 initialize 响应可捎带 `environmentInfo`
     /// （None = 模拟旧服务端，客户端取环境元数据须回退 environment/info 调用）。
@@ -3749,368 +3501,6 @@ mod tests {
         assert_eq!(cached, expected_info);
     }
 
-    /// fs/readStream 全链路：注册路由 → 发请求 → 服务端推 chunk×2 + done →
-    /// 客户端按序收齐；done 后路由自动注销。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_read_stream_delivers_pushed_chunks_in_order() {
-        let (client, server) =
-            connect_with_fake_server(|mut lines, mut server_writer| async move {
-                let request = match read_jsonrpc_line(&mut lines).await {
-                    JSONRPCMessage::Request(request) if request.method == FS_READ_STREAM_METHOD => {
-                        request
-                    }
-                    other => panic!("expected fs/readStream request, got {other:?}"),
-                };
-                let params: FsReadStreamParams =
-                    serde_json::from_value(request.params.expect("readStream params"))
-                        .expect("readStream params should deserialize");
-                assert_eq!(params.handle_id, "handle-1");
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Response(JSONRPCResponse {
-                        id: request.id,
-                        result: serde_json::to_value(FsReadStreamResponse {
-                            handle_id: params.handle_id.clone(),
-                            total_size: Some(6),
-                        })
-                        .expect("readStream response should serialize"),
-                    }),
-                )
-                .await;
-                for (seq, bytes, eof) in [
-                    (0_u64, b"foo".as_slice(), false),
-                    (1_u64, b"bar".as_slice(), true),
-                ] {
-                    write_jsonrpc_line(
-                        &mut server_writer,
-                        JSONRPCMessage::Notification(JSONRPCNotification {
-                            method: FS_READ_STREAM_CHUNK_METHOD.to_string(),
-                            params: Some(
-                                serde_json::to_value(FsReadStreamChunkNotification {
-                                    handle_id: "handle-1".to_string(),
-                                    seq,
-                                    chunk: bytes.to_vec().into(),
-                                    eof,
-                                })
-                                .expect("chunk notification should serialize"),
-                            ),
-                        }),
-                    )
-                    .await;
-                }
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Notification(JSONRPCNotification {
-                        method: FS_READ_STREAM_DONE_METHOD.to_string(),
-                        params: Some(
-                            serde_json::to_value(FsReadStreamDoneNotification {
-                                handle_id: "handle-1".to_string(),
-                                total_bytes: 6,
-                                error: None,
-                            })
-                            .expect("done notification should serialize"),
-                        ),
-                    }),
-                )
-                .await;
-            })
-            .await;
-
-        // 先注册路由再发请求：服务端响应后即开始推送，注册不能比推送晚到。
-        let mut rx = client
-            .register_fs_read_stream("handle-1".to_string())
-            .expect("register should succeed");
-        let response = client
-            .fs_read_stream(FsReadStreamParams {
-                handle_id: "handle-1".to_string(),
-                path: PathUri::from_host_native_path(stream_fixture_path("big.log"))
-                    .expect("path uri"),
-                offset: 0,
-                len: None,
-                block_size: None,
-                sandbox: None,
-            })
-            .await
-            .expect("readStream should succeed");
-        assert_eq!(response.total_size, Some(6));
-
-        match rx.recv().await {
-            Some(FsReadStreamEvent::Chunk(chunk)) => assert_eq!(chunk.as_ref(), b"foo"),
-            other => panic!("expected first chunk, got {other:?}"),
-        }
-        match rx.recv().await {
-            Some(FsReadStreamEvent::Chunk(chunk)) => assert_eq!(chunk.as_ref(), b"bar"),
-            other => panic!("expected second chunk, got {other:?}"),
-        }
-        match rx.recv().await {
-            Some(FsReadStreamEvent::Done) => {}
-            other => panic!("expected done, got {other:?}"),
-        }
-        // done 后路由已注销（done 即终止，注册表不残留）。
-        assert!(
-            client
-                .inner
-                .fs_read_streams
-                .load()
-                .get("handle-1")
-                .is_none(),
-            "done should remove the stream route"
-        );
-        server.await.expect("server task should finish");
-    }
-
-    /// done 携带 error 时流转为 Failed。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_read_stream_done_with_error_fails_stream() {
-        let (client, server) =
-            connect_with_fake_server(|mut lines, mut server_writer| async move {
-                let request = match read_jsonrpc_line(&mut lines).await {
-                    JSONRPCMessage::Request(request) if request.method == FS_READ_STREAM_METHOD => {
-                        request
-                    }
-                    other => panic!("expected fs/readStream request, got {other:?}"),
-                };
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Response(JSONRPCResponse {
-                        id: request.id,
-                        result: serde_json::to_value(FsReadStreamResponse {
-                            handle_id: "handle-err".to_string(),
-                            total_size: None,
-                        })
-                        .expect("readStream response should serialize"),
-                    }),
-                )
-                .await;
-                // 服务端读到一半磁盘出错：以 done(error) 收尾。
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Notification(JSONRPCNotification {
-                        method: FS_READ_STREAM_DONE_METHOD.to_string(),
-                        params: Some(
-                            serde_json::to_value(FsReadStreamDoneNotification {
-                                handle_id: "handle-err".to_string(),
-                                total_bytes: 0,
-                                error: Some("disk error".to_string()),
-                            })
-                            .expect("done notification should serialize"),
-                        ),
-                    }),
-                )
-                .await;
-            })
-            .await;
-
-        let mut rx = client
-            .register_fs_read_stream("handle-err".to_string())
-            .expect("register should succeed");
-        client
-            .fs_read_stream(FsReadStreamParams {
-                handle_id: "handle-err".to_string(),
-                path: PathUri::from_host_native_path(stream_fixture_path("big.log"))
-                    .expect("path uri"),
-                offset: 0,
-                len: None,
-                block_size: None,
-                sandbox: None,
-            })
-            .await
-            .expect("readStream should succeed");
-
-        match rx.recv().await {
-            Some(FsReadStreamEvent::Failed(message)) => assert_eq!(message, "disk error"),
-            other => panic!("expected failure, got {other:?}"),
-        }
-        server.await.expect("server task should finish");
-    }
-
-    /// 未知句柄的推送静默丢弃：不炸、不影响已注册路由、连接不判死。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_read_stream_ignores_unknown_handle() {
-        // 服务端推完后保持连接到断言完成（否则 writer drop 触发断连，
-        // fail_all 会向已注册流合成 Failed，干扰断言）。
-        let (hold_tx, hold_rx) = oneshot::channel::<()>();
-        let (client, server) = connect_with_fake_server(|_lines, server_writer| async move {
-            let mut server_writer = server_writer;
-            for message in [
-                JSONRPCMessage::Notification(JSONRPCNotification {
-                    method: FS_READ_STREAM_CHUNK_METHOD.to_string(),
-                    params: Some(
-                        serde_json::to_value(FsReadStreamChunkNotification {
-                            handle_id: "handle-999".to_string(),
-                            seq: 0,
-                            chunk: b"x".to_vec().into(),
-                            eof: true,
-                        })
-                        .expect("chunk notification should serialize"),
-                    ),
-                }),
-                JSONRPCMessage::Notification(JSONRPCNotification {
-                    method: FS_READ_STREAM_DONE_METHOD.to_string(),
-                    params: Some(
-                        serde_json::to_value(FsReadStreamDoneNotification {
-                            handle_id: "handle-999".to_string(),
-                            total_bytes: 1,
-                            error: None,
-                        })
-                        .expect("done notification should serialize"),
-                    ),
-                }),
-            ] {
-                write_jsonrpc_line(&mut server_writer, message).await;
-            }
-            let _ = hold_rx.await;
-            drop(server_writer);
-        })
-        .await;
-
-        let mut rx = client
-            .register_fs_read_stream("handle-alive".to_string())
-            .expect("register should succeed");
-        // 给推送留出到达与分发的时间：已注册路由不应收到任何事件。
-        assert!(
-            timeout(Duration::from_millis(200), rx.recv())
-                .await
-                .is_err(),
-            "unknown-handle notifications must not reach registered streams"
-        );
-        assert!(!client.inner.is_failed(), "connection should stay healthy");
-        drop(rx);
-        hold_tx.send(()).expect("hold should signal");
-        server.await.expect("server task should finish");
-    }
-
-    /// fs/writeStream 全链路：请求开句柄 → chunk 通知（seq 严格序）→ done 请求收尾。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_write_stream_sends_ordered_chunks_and_done() {
-        let (client, server) =
-            connect_with_fake_server(|mut lines, mut server_writer| async move {
-                let request = match read_jsonrpc_line(&mut lines).await {
-                    JSONRPCMessage::Request(request)
-                        if request.method == FS_WRITE_STREAM_METHOD =>
-                    {
-                        request
-                    }
-                    other => panic!("expected fs/writeStream request, got {other:?}"),
-                };
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Response(JSONRPCResponse {
-                        id: request.id,
-                        result: serde_json::to_value(FsWriteStreamResponse {
-                            handle_id: "whandle".to_string(),
-                        })
-                        .expect("writeStream response should serialize"),
-                    }),
-                )
-                .await;
-
-                for (expected_seq, expected) in
-                    [(0_u64, b"hello".as_slice()), (1_u64, b"world".as_slice())]
-                {
-                    match read_jsonrpc_line(&mut lines).await {
-                        JSONRPCMessage::Notification(notification)
-                            if notification.method == FS_WRITE_STREAM_CHUNK_METHOD =>
-                        {
-                            let params: FsWriteStreamChunkNotification =
-                                serde_json::from_value(notification.params.expect("chunk params"))
-                                    .expect("chunk params should deserialize");
-                            assert_eq!(params.handle_id, "whandle");
-                            assert_eq!(params.seq, expected_seq);
-                            assert_eq!(params.chunk.into_inner(), expected);
-                        }
-                        other => panic!("expected fs/writeStream chunk, got {other:?}"),
-                    }
-                }
-
-                let done = match read_jsonrpc_line(&mut lines).await {
-                    JSONRPCMessage::Request(request)
-                        if request.method == FS_WRITE_STREAM_DONE_METHOD =>
-                    {
-                        request
-                    }
-                    other => panic!("expected fs/writeStream/done request, got {other:?}"),
-                };
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Response(JSONRPCResponse {
-                        id: done.id,
-                        result: serde_json::to_value(FsWriteStreamDoneResponse {
-                            handle_id: "whandle".to_string(),
-                            total_bytes: 10,
-                        })
-                        .expect("done response should serialize"),
-                    }),
-                )
-                .await;
-            })
-            .await;
-
-        client
-            .fs_write_stream(FsWriteStreamParams {
-                handle_id: "whandle".to_string(),
-                path: PathUri::from_host_native_path(stream_fixture_path("out.bin"))
-                    .expect("path uri"),
-                offset: None,
-                sandbox: None,
-            })
-            .await
-            .expect("writeStream should succeed");
-        client
-            .fs_write_stream_chunk(FsWriteStreamChunkNotification {
-                handle_id: "whandle".to_string(),
-                seq: 0,
-                chunk: b"hello".to_vec().into(),
-                eof: false,
-            })
-            .await
-            .expect("chunk 0 should send");
-        client
-            .fs_write_stream_chunk(FsWriteStreamChunkNotification {
-                handle_id: "whandle".to_string(),
-                seq: 1,
-                chunk: b"world".to_vec().into(),
-                eof: true,
-            })
-            .await
-            .expect("chunk 1 should send");
-        let done = client
-            .fs_write_stream_done(FsWriteStreamDoneParams {
-                handle_id: "whandle".to_string(),
-            })
-            .await
-            .expect("done should succeed");
-        assert_eq!(done.total_bytes, 10);
-        server.await.expect("server task should finish");
-    }
-
-    /// 连接断开时在飞的 fs/readStream 收到合成 Failed（不断言重连——默认策略下
-    /// 断连即失败，对齐 transport_disconnect_fails_sessions 先例）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_read_stream_fails_when_transport_disconnects() {
-        let (disconnect_tx, disconnect_rx) = oneshot::channel::<()>();
-        let (client, server) = connect_with_fake_server(|_lines, server_writer| async move {
-            let _ = disconnect_rx.await;
-            drop(server_writer);
-        })
-        .await;
-
-        let mut rx = client
-            .register_fs_read_stream("orphan".to_string())
-            .expect("register should succeed");
-        disconnect_tx.send(()).expect("disconnect should signal");
-
-        let event = timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("stream failure should not time out")
-            .expect("stream channel should deliver the failure");
-        let FsReadStreamEvent::Failed(message) = event else {
-            panic!("expected stream failure after disconnect, got {event:?}");
-        };
-        assert_eq!(message, "exec-server transport disconnected");
-        server.await.expect("server task should finish");
-    }
-
     use super::ExecServerError;
 
     /// initialize 响应的 protocolVersion 可由测试自定义（None = 线上省略
@@ -4177,7 +3567,7 @@ mod tests {
     /// protocolVersion（serde 缺省空串）放行兼容。
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn initialize_accepts_matching_major_and_legacy_servers() {
-        let (client, server) = connect_with_protocol_version(Some("1.99"))
+        let (client, server) = connect_with_protocol_version(Some("2.99"))
             .await
             .expect("same major must connect");
         // 服务端先读到 initialized 再收尾（先于客户端 drop，避免 EOF 竞态）
@@ -4189,100 +3579,6 @@ mod tests {
             .expect("legacy server without protocolVersion must connect");
         server.await.expect("server task should finish");
         drop(client);
-    }
-
-    /// 终止事件不许丢：推送队列恰好填满时 done 仍须送达（满员转异步排队），
-    /// 收齐全部数据的流不得以 UnexpectedEof 误终（数据块的 try_send 背压
-    /// 纪律不变——溢出仍断流）。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn fs_read_stream_done_is_delivered_on_a_full_queue() {
-        let chunk_count = super::FS_READ_STREAM_QUEUE_CAPACITY as u64;
-        let (client, server) =
-            connect_with_fake_server(move |mut lines, mut server_writer| async move {
-                let request = match read_jsonrpc_line(&mut lines).await {
-                    JSONRPCMessage::Request(request) if request.method == FS_READ_STREAM_METHOD => {
-                        request
-                    }
-                    other => panic!("expected fs/readStream request, got {other:?}"),
-                };
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Response(JSONRPCResponse {
-                        id: request.id,
-                        result: serde_json::to_value(FsReadStreamResponse {
-                            handle_id: "handle-full".to_string(),
-                            total_size: Some(chunk_count),
-                        })
-                        .expect("readStream response should serialize"),
-                    }),
-                )
-                .await;
-                for seq in 0..chunk_count {
-                    write_jsonrpc_line(
-                        &mut server_writer,
-                        JSONRPCMessage::Notification(JSONRPCNotification {
-                            method: FS_READ_STREAM_CHUNK_METHOD.to_string(),
-                            params: Some(
-                                serde_json::to_value(FsReadStreamChunkNotification {
-                                    handle_id: "handle-full".to_string(),
-                                    seq,
-                                    chunk: b"x".to_vec().into(),
-                                    eof: seq + 1 == chunk_count,
-                                })
-                                .expect("chunk notification should serialize"),
-                            ),
-                        }),
-                    )
-                    .await;
-                }
-                write_jsonrpc_line(
-                    &mut server_writer,
-                    JSONRPCMessage::Notification(JSONRPCNotification {
-                        method: FS_READ_STREAM_DONE_METHOD.to_string(),
-                        params: Some(
-                            serde_json::to_value(FsReadStreamDoneNotification {
-                                handle_id: "handle-full".to_string(),
-                                total_bytes: chunk_count,
-                                error: None,
-                            })
-                            .expect("done notification should serialize"),
-                        ),
-                    }),
-                )
-                .await;
-            })
-            .await;
-
-        let mut rx = client
-            .register_fs_read_stream("handle-full".to_string())
-            .expect("register should succeed");
-        client
-            .fs_read_stream(FsReadStreamParams {
-                handle_id: "handle-full".to_string(),
-                path: PathUri::from_host_native_path(stream_fixture_path("big.log"))
-                    .expect("path uri"),
-                offset: 0,
-                len: None,
-                block_size: None,
-                sandbox: None,
-            })
-            .await
-            .expect("readStream should succeed");
-
-        for expected_seq in 0..chunk_count {
-            match rx.recv().await {
-                Some(FsReadStreamEvent::Chunk(chunk)) => {
-                    assert_eq!(chunk.as_ref(), b"x", "chunk {expected_seq}");
-                }
-                other => panic!("expected chunk {expected_seq}, got {other:?}"),
-            }
-        }
-        // 队列曾满：done 的 try_send 失败后转异步排队，仍须在末块之后送达
-        match rx.recv().await {
-            Some(FsReadStreamEvent::Done) => {}
-            other => panic!("done must be delivered even on a full queue, got {other:?}"),
-        }
-        server.await.expect("server task should finish");
     }
 
     mod network_policy_tests;

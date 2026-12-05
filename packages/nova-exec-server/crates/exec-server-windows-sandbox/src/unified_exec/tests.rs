@@ -105,6 +105,7 @@ fn powershell_literal(path: &Path) -> String {
     path.to_string_lossy().replace('\'', "''")
 }
 
+// stdio_dir 必须位于沙箱可写根内；控制状态目录不能用作后代标记与重定向交换区。
 fn start_powershell_child(
     pwsh: &Path,
     stdio_dir: &Path,
@@ -675,8 +676,7 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
     // 实证（追平上游 6478a751fd + nextest 隔离 + 重试 + 串行化后仍在 GH
     // 托管 windows runner 确定性失败）：服务会话上下文的 job object 连带
     // 清理 descendant，"descendant 存活"断言不可验证。codex CI 在自管
-    // runner 池运行本组测试，托管 runner 与真机不受影响。
-    // TODO(nova): Windows 真机 relay 环境落地后移除本门控。
+    // runner 池运行本组测试；真机 relay 已做无 CI 补跑。
     if std::env::var_os("CI").is_some() {
         eprintln!("skipping: hosted-runner job-object hierarchy kills sandbox descendants");
         return;
@@ -687,17 +687,20 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
     let _guard = legacy_process_test_guard();
     let cwd = sandbox_cwd();
     let sandbox_home = sandbox_home("legacy-capture-pwsh");
+    let test_files = TempDir::new_in(&cwd).expect("create writable capture fixture");
     println!(
         "capture pwsh sandbox_home={}",
         sandbox_home.path().display()
     );
-    let ready_marker = sandbox_home.path().join("descendant-started");
-    let release_marker = sandbox_home.path().join("release-descendant");
-    let survival_marker = sandbox_home.path().join("descendant-survived");
+    let parent_pid = test_files.path().join("parent.pid");
+    let ready_marker = test_files.path().join("descendant-started");
+    let survival_marker = test_files.path().join("descendant-survived");
+    // 后代直接等待根进程退出再写存活标记；不再由测试线程等 capture 返回后
+    // 释放后代，避免继承的 stdio 管道把双方同步关系拖成超时。
     let descendant_command = format!(
-        "$deadline=(Get-Date).AddSeconds(30); Set-Content -LiteralPath '{}' -Value $PID; while (-not (Test-Path -LiteralPath '{}')) {{ if ((Get-Date) -ge $deadline) {{ exit 3 }}; Start-Sleep -Milliseconds 25 }}; Set-Content -LiteralPath '{}' -Value survived",
+        "$parentPid = [int](Get-Content -LiteralPath '{}'); Set-Content -LiteralPath '{}' -Value $PID; if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{ Wait-Process -Id $parentPid -Timeout 30 -ErrorAction Stop }}; Set-Content -LiteralPath '{}' -Value survived",
+        powershell_literal(&parent_pid),
         powershell_literal(&ready_marker),
-        powershell_literal(&release_marker),
         powershell_literal(&survival_marker),
     );
     let parent_tail = format!(
@@ -705,13 +708,9 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
         powershell_literal(&ready_marker),
     );
     let parent_command = format!(
-        "{ASSERT_NO_CONSOLE} Write-Output LEGACY-CAPTURE-DIRECT; {}",
-        start_powershell_child(
-            &pwsh,
-            sandbox_home.path(),
-            &descendant_command,
-            &parent_tail,
-        ),
+        "Set-Content -LiteralPath '{}' -Value $PID; Write-Output LEGACY-CAPTURE-DIRECT; {}",
+        powershell_literal(&parent_pid),
+        start_powershell_child(&pwsh, test_files.path(), &descendant_command, &parent_tail),
     );
     let permission_profile = PermissionProfile::workspace_write();
     let result = run_windows_sandbox_capture(
@@ -730,14 +729,7 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
         /*cancellation*/ None,
     )
     .expect("run legacy capture powershell");
-    let descendant_pid = fs::read_to_string(&ready_marker)
-        .expect("read descendant pid")
-        .trim()
-        .parse()
-        .expect("parse descendant pid");
-    let descendant_process = open_process_for_wait(descendant_pid);
-    fs::write(&release_marker, "release").expect("release descendant after root exit");
-    let descendant_process = descendant_process.expect("open descendant after normal capture exit");
+    assert!(ready_marker.exists(), "capture descendant did not start");
 
     println!("capture pwsh exit_code={}", result.exit_code);
     println!("capture pwsh timed_out={}", result.timed_out);
@@ -753,8 +745,6 @@ fn legacy_capture_emits_output_and_preserves_descendant_after_normal_exit() {
         wait_for_path(&survival_marker, Duration::from_secs(10)),
         "sandbox descendant did not survive normal capture exit"
     );
-    wait_for_process_exit(&descendant_process, Duration::from_secs(10))
-        .expect("sandbox descendant did not exit after release");
 }
 
 #[test]
@@ -762,7 +752,7 @@ fn legacy_workspace_write_delete_is_limited_to_writable_roots() {
     // 实证（同 legacy_capture）：托管 runner 服务环境下，可写根外的删除
     // 未被拦截——workspace_write 删除限制语义在 GH 托管 runner 不可验证
     // （策略构造层语义由 setup.rs 单测覆盖）。codex CI 在自管 runner 池
-    // 运行本组测试。TODO(nova): 真机 relay 落地后移除本门控。
+    // 运行本组测试；真机 relay 已做无 CI 补跑。
     if std::env::var_os("CI").is_some() {
         eprintln!("skipping: legacy sandbox delete semantics are unverifiable on hosted runners");
         return;
@@ -886,8 +876,9 @@ fn legacy_capture_cancellation_terminates_descendants_without_timeout() {
     let _guard = legacy_process_test_guard();
     let cwd = sandbox_cwd();
     let sandbox_home = sandbox_home("legacy-capture-cancel");
-    let descendant_marker = sandbox_home.path().join("descendant-survived");
-    let ready_marker = sandbox_home.path().join("descendant-started");
+    let test_files = TempDir::new_in(&cwd).expect("create writable cancellation fixture");
+    let descendant_marker = test_files.path().join("descendant-survived");
+    let ready_marker = test_files.path().join("descendant-started");
     let descendant_command = format!(
         "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 1; Set-Content -LiteralPath '{}' -Value survived",
         powershell_literal(&ready_marker),
@@ -895,7 +886,7 @@ fn legacy_capture_cancellation_terminates_descendants_without_timeout() {
     );
     let parent_command = start_powershell_child(
         &pwsh,
-        sandbox_home.path(),
+        test_files.path(),
         &descendant_command,
         "Start-Sleep -Seconds 30",
     );
@@ -974,9 +965,10 @@ async fn assert_legacy_tty_descendant_lifecycle(
         LegacyTtyDescendantLifecycle::Terminate => "legacy-tty-descendant-terminate",
         LegacyTtyDescendantLifecycle::Preserve => "legacy-tty-descendant-preserve",
     });
-    let ready_marker = sandbox_home.path().join("descendant-started");
-    let release_marker = sandbox_home.path().join("release-descendant");
-    let survival_marker = sandbox_home.path().join("descendant-survived");
+    let test_files = TempDir::new_in(&cwd).expect("create writable ConPTY lifecycle fixture");
+    let ready_marker = test_files.path().join("descendant-started");
+    let release_marker = test_files.path().join("release-descendant");
+    let survival_marker = test_files.path().join("descendant-survived");
     let child_tail = match lifecycle {
         LegacyTtyDescendantLifecycle::Terminate => "Start-Sleep -Seconds 30".to_string(),
         LegacyTtyDescendantLifecycle::Preserve => format!(
@@ -997,8 +989,10 @@ async fn assert_legacy_tty_descendant_lifecycle(
         ),
     };
     let parent_command =
-        start_powershell_child(pwsh, sandbox_home.path(), &child_command, &parent_tail);
+        start_powershell_child(pwsh, test_files.path(), &child_command, &parent_tail);
     let permission_profile = PermissionProfile::workspace_write();
+    // 本例验证 job 与后代生命周期，而非 stdin EOF；当前 ConPTY 上启动即关闭
+    // stdin 会让 pwsh 以 STATUS_CONTROL_C_EXIT 退出，掩盖被测语义。
     let spawned = spawn_windows_sandbox_session_legacy(
         &permission_profile,
         workspace_roots_for(cwd.as_path()).as_slice(),
@@ -1015,7 +1009,7 @@ async fn assert_legacy_tty_descendant_lifecycle(
         &[],
         &[],
         /*tty*/ true,
-        /*stdin_open*/ false,
+        /*stdin_open*/ true,
     )
     .await
     .expect("spawn legacy sandbox ConPTY lifecycle test");
@@ -1058,7 +1052,7 @@ async fn assert_legacy_tty_descendant_lifecycle(
 fn legacy_tty_job_terminates_and_preserves_descendants() {
     // 实证（同 legacy_capture）：GH 托管 runner 的 job object 干扰 legacy
     // sandbox 的 descendant 生命周期，托管环境不可验证；codex CI 在自管
-    // runner 池运行本组测试。TODO(nova): 真机 relay 落地后移除本门控。
+    // runner 池运行本组测试；真机 relay 已做无 CI 补跑。
     if std::env::var_os("CI").is_some() {
         eprintln!(
             "skipping: hosted-runner job-object hierarchy interferes with sandbox descendants"
@@ -1133,7 +1127,6 @@ fn legacy_tty_powershell_emits_output_and_accepts_input() {
     });
 }
 #[test]
-#[ignore = "TODO: legacy ConPTY cmd.exe exits with STATUS_DLL_INIT_FAILED in CI"]
 fn legacy_tty_cmd_emits_output_and_accepts_input() {
     let runtime = current_thread_runtime();
     runtime.block_on(async move {

@@ -267,7 +267,7 @@ npm link        # 全局注册 `nova` 命令
 
 ### `nova-exec-server`（Rust 通用执行后端）与 `nova-exec-server-client`（Python SDK）
 
-- **定位**：编程无绑定的通用执行后端——进程/文件系统/PTY + 三平台沙箱（macOS Seatbelt、Linux bwrap+landlock、Windows restricted token）+ managed network sandbox，JSON-RPC over stdio / WebSocket，另含 Nova Noise Relay 远程接入。fs 含大文件流式端点 `fs/readStream`（服务端推送，支持平台沙箱）/ `fs/writeStream`（客户端分片推）。**协议即产品**：执行契约在 `packages/nova-exec-server/PROTOCOL.md`，Relay 契约与部署在 `RELAY_PROTOCOL.md`，任何语言照文档可实现客户端。
+- **定位**：编程无绑定的通用执行后端——进程/文件系统/PTY + 三平台沙箱（macOS Seatbelt、Linux bwrap+landlock、Windows restricted token）+ managed network sandbox，JSON-RPC over stdio / WebSocket，另含 Nova Noise Relay 远程接入。大文件读写统一使用 codex 拉取模型：`fs/open` + `fs/readBlock` / `fs/writeBlock` + `fs/close`。**协议即产品**：执行契约在 `packages/nova-exec-server/PROTOCOL.md`，Relay 契约与部署在 `RELAY_PROTOCOL.md`，任何语言照文档可实现客户端。
 - **边界（重要）**：executor 不知道 agent/模型/工具/会话概念。已移除：模型 API 层、agent 配置体系、Rust 侧工具注册处、`capabilityRoots/discoverV1` 端点。**不要在 executor 里重新引入这些概念**——工具契约在 Nova 包体系（Python），正确接法是在 `nova_coding_agent` 的 bash 引擎后面挂 executor 实现（本地 subprocess ↔ executor 同缝切换）。
 - **`nova-exec-server-client`**：executor 栈的客户端运行时（连接 + 发现 + 物化）。
   连接面：`ExecutorClient`（process/fs/pty + errors），initialize 时做 `protocolVersion` major 匹配；
@@ -279,6 +279,7 @@ npm link        # 全局注册 `nova` 命令
   已删除其自带的 Tool/Plugin/ExecutorBackend 三件套（与 Nova 契约冲突），不要恢复。
 - 鉴权：executor 本地回环 stdio/WS 的入站鉴权默认关、可按旗标开启；公网暴露归 Nova Relay。Relay 使用自有 enrollment token、注册代际与短期 harness 授权，生产 Registry/Rendezvous 为 Nova 自研服务。
 - 构建/测试：`cargo build --workspace` / `cargo test --workspace`（在 `packages/nova-exec-server` 下）。
+- 节点安装包：`python -m scripts.build_package --target <target triple>` 生成 `bin + nova-resources + nova-path + nova-package.json`；`install_context.rs` 识别安装布局并上报真实 `prependPathDirs`，开发构建为空。
 
 ---
 

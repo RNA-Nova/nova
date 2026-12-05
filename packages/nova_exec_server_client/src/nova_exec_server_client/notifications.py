@@ -1,20 +1,8 @@
-"""统一通知分发层（对位 Rust client.rs 的 Inner 注册表分发）
+"""连接级通知统一分发：HTTP 流式响应体与按方法订阅的通用事件。
 
-连接级通知入口单一化：底层传输收到的每条通知都经 `NotificationRouter.dispatch`
-进入，按方法分流、按 handle_id 路由到注册的消费者——一个通知只叫醒该醒的
-消费者（而不是每个消费者自挂 on_notification 自过滤全量流量）。
-
-当前承载 fs/readStream 的服务端推送（chunk/done）。进程族通知
-（process/output|exited|closed）SDK 侧为轮询消费（process/read），不经推送，
-将来接入推送模型时同样注册到本层。
-
-断线语义：服务端断连即 `close_all` fs 句柄表（读流任务错误收尾、done 发往
-死连接被弃），resume 只对 process 重挂通知通道——恢复成功后 fs 读流也
-**不会继续**。故连接一开始恢复（recovering）即经 `fail_channel` 给该通道
-全部挂起消费者（fs 读流 / http 流式响应体 / 方法订阅队列）发终态失败
-（对位 Rust recover 起手 `fail_all_http_body_streams`、失败时
-`fail_all_in_flight_work`）；恢复失败与连接刷新退役同路径清扫。消费者收
-终态失败响亮收尾，绝不干等——不存在"流跨重连自然继续"。
+底层传输收到的通知统一经 NotificationRouter.dispatch 进入；HTTP 按 requestId
+精确路由，通用事件按方法名扇出。连接恢复或刷新时 fail_channel 给挂起消费者
+发终态失败，保证消费者不会干等。
 """
 
 from __future__ import annotations
@@ -24,50 +12,9 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from nova_async import TaskTracker
-from nova_exec_protocol import (
-    FS_READ_STREAM_CHUNK,
-    FS_READ_STREAM_DONE,
-    HTTP_REQUEST_BODY_DELTA,
-    FsReadStreamChunkNotification,
-    FsReadStreamDoneNotification,
-    HttpRequestBodyDeltaNotification,
-)
+from nova_exec_protocol import HTTP_REQUEST_BODY_DELTA, HttpRequestBodyDeltaNotification
 
 logger = logging.getLogger(__name__)
-
-#: fs/readStream 推送的每流排队上限（块）：默认块 256KB 时约 8MB 缓冲
-#: （对位 Rust FS_READ_STREAM_QUEUE_CAPACITY）。慢消费者宁可断流报错，
-#: 也不阻塞连接级通知分发、不让内存无界膨胀。
-READ_STREAM_QUEUE_CAPACITY = 32
-
-
-@dataclass(frozen=True)
-class ReadStreamEvent:
-    """fs/readStream 推送经统一分发转成的流项（对位 Rust FsReadStreamEvent）"""
-
-    kind: Literal["chunk", "done", "failed"]
-    #: kind == "chunk" 时的数据块
-    chunk: bytes = b""
-    #: kind == "done" 时服务端实际推送的总字节数（消费者校验收齐用）
-    total_bytes: int | None = None
-    #: kind == "failed" 时的错误描述（done 携带 error，或连接失败时客户端合成）
-    error: str | None = None
-    #: kind == "failed" 时标识服务端句柄是否已收摊/消亡：True = 服务端终态
-    #: （done 携带 error）或连接清扫（句柄随连接消亡）——消费者不得再补
-    #: fs/close；False = 客户端本地断流（背压队列满/畸形推送兜底），服务端
-    #: 读句柄仍活着，消费者须按未收摊路径补发 fs/close（对位 Rust
-    #: PushReadRegistration::drop 的 active 语义）
-    server_settled: bool = False
-
-
-@dataclass
-class _StreamRegistration:
-    """一条已注册的读流：消费队列 + 所属通道（连接失败清扫按通道过滤）"""
-
-    queue: asyncio.Queue[ReadStreamEvent]
-    channel: str | None = field(default=None)
-
 
 #: http 流式响应体的每流队列容量（对位 Rust `http_response_body_stream.rs`
 #: 的 256 格）；字节预算 16MB——超任一即终态失败（响亮错误进队列），
@@ -148,19 +95,16 @@ def _http_error_event(request_id: str, reason: str) -> dict[str, Any]:
 class NotificationRouter:
     """连接级通知统一分发器（注册表 + dispatch 入口）
 
-    - `register_stream`：发 fs/readStream 请求**之前**注册（服务端响应后即开始
-      推送，注册不能比推送晚到——对位 Rust register_fs_read_stream 的调用纪律）
     - `register_http_body_stream`：发 `http/request`（stream_response）之前注册，
       按 requestId 精确路由（对位 Rust http_response_body_stream：每请求一条
       独立通道——广播到所有方法队列会让并发双流互串，曾是 S 级 bug）
     - `dispatch`：传输层 on_notification 的唯一入口（异常留痕不传播——
       通知分发不许炸掉接收循环）
     - `fail_channel`：恢复开始/恢复失败/刷新退役时清扫通道在途推送工作
-      （fs 读流 + http 流式响应体 + 方法订阅队列）
+      （http 流式响应体 + 方法订阅队列）
     """
 
     def __init__(self) -> None:
-        self._streams: dict[str, _StreamRegistration] = {}
         #: 按方法名订阅的通用队列（networkPolicyDecision 等无请求 id 的通知）
         self._method_queues: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         #: http 流式响应体的按 requestId 键控队列（每请求一条，对位 Rust）
@@ -168,10 +112,6 @@ class NotificationRouter:
         #: http 在队字节的连接级共享预算（跨全部并发 http 流——对位 Rust
         #: `Inner.http_body_stream_byte_budget` 单一信号量）
         self._http_byte_budget = _HttpByteBudget()
-        #: 满队列转异步投递的终止事件任务台账（持引用防 GC 中途回收，完成
-        #: 自摘，异常终结经台账日志强制浮出——对位 Rust 满员 spawn send 的
-        #: "任务不滞留"语义）
-        self._terminal_tasks = TaskTracker(name="terminal-event-delivery")
 
     def register_method(self, method: str) -> asyncio.Queue[dict[str, Any]]:
         """按方法名注册通用通知订阅（返回消费队列；重复注册追加新队列）"""
@@ -185,22 +125,6 @@ class NotificationRouter:
             queues.remove(queue)
             if not queues:
                 self._method_queues.pop(method, None)
-
-    def register_stream(
-        self, handle_id: str, *, channel: str | None = None
-    ) -> asyncio.Queue[ReadStreamEvent]:
-        """注册 fs/readStream 推送路由，返回消费队列（句柄重复即协议违约）"""
-        if handle_id in self._streams:
-            raise ValueError(f"fs/readStream handle already registered: {handle_id}")
-        queue: asyncio.Queue[ReadStreamEvent] = asyncio.Queue(
-            maxsize=READ_STREAM_QUEUE_CAPACITY
-        )
-        self._streams[handle_id] = _StreamRegistration(queue=queue, channel=channel)
-        return queue
-
-    def unregister_stream(self, handle_id: str) -> None:
-        """注销推送路由（流结束/放弃时调用，幂等）"""
-        self._streams.pop(handle_id, None)
 
     def register_http_body_stream(
         self, request_id: str
@@ -223,17 +147,7 @@ class NotificationRouter:
         """传输层通知入口：按方法分流、按 handle_id 路由（对位 handle_server_notification）"""
         method = message.get("method")
         try:
-            if method == FS_READ_STREAM_CHUNK:
-                params = FsReadStreamChunkNotification.model_validate(
-                    message.get("params") or {}
-                )
-                self._deliver_chunk(params)
-            elif method == FS_READ_STREAM_DONE:
-                params = FsReadStreamDoneNotification.model_validate(
-                    message.get("params") or {}
-                )
-                self._finish_stream(params)
-            elif method == HTTP_REQUEST_BODY_DELTA:
+            if method == HTTP_REQUEST_BODY_DELTA:
                 raw_params = message.get("params") or {}
                 # per-delta 双检之一：编码串长帽（对位 Rust
                 # handle_http_body_delta_notification 的 MAX_ENCODED 预检——
@@ -275,37 +189,8 @@ class NotificationRouter:
             logger.warning(
                 "failed to dispatch executor notification %s", method, exc_info=True
             )
-            if method in (FS_READ_STREAM_CHUNK, FS_READ_STREAM_DONE):
-                self._fail_fs_streams_after_malformed(message, method)
-            elif method == HTTP_REQUEST_BODY_DELTA:
+            if method == HTTP_REQUEST_BODY_DELTA:
                 self._fail_http_streams_after_malformed(message)
-
-    def _fail_fs_streams_after_malformed(
-        self, message: dict[str, Any], method: str
-    ) -> None:
-        """畸形 fs 推送的兜底终态：能提出 handleId 只 fail 该流，提不出则 fail
-        全表（向 Rust 严格姿态靠拢的兜底——Rust 分发失败即断连、全部流终态；
-        SDK 从宽为单流/全表终态，但不许静默丢弃让消费者干等）。
-
-        合成的 failed 为本地终态（server_settled=False）——服务端读句柄很可能
-        仍活着（只是它的推送我们没解析动），消费者按未收摊路径补发 fs/close。
-        """
-        reason = f"malformed {method} notification"
-        params = message.get("params")
-        handle_id = params.get("handleId") if isinstance(params, dict) else None
-        if isinstance(handle_id, str):
-            registration = self._streams.pop(handle_id, None)
-            if registration is not None:
-                self._push_terminal(
-                    registration, ReadStreamEvent(kind="failed", error=reason)
-                )
-            return
-        drained = list(self._streams.items())
-        self._streams.clear()
-        for _handle_id, registration in drained:
-            self._push_terminal(
-                registration, ReadStreamEvent(kind="failed", error=reason)
-            )
 
     def _fail_http_streams_after_malformed(self, message: dict[str, Any]) -> None:
         """畸形/超限 bodyDelta 的兜底终态（含 per-delta 帽触发的协议错误——
@@ -331,11 +216,8 @@ class NotificationRouter:
         """清扫通道在途推送工作（恢复开始/恢复失败/刷新退役时调用；消费者收
         终态失败而非干等）。
 
-        对位 Rust `fail_all_in_flight_work`（`fail_all_fs_read_streams` +
-        `fail_all_http_body_streams`）：
+        对位 Rust `fail_all_http_body_streams`：
 
-        - fs 读流：按注册时的通道标签精确清扫（双通道分离时数据面故障不
-          殃及控制面挂起流）
         - http 流式响应体：逐流推 done+error 终态（对位 Rust
           `fail_all_http_body_streams` 的合成 delta——seq 占位 1，消费者
           先查 error 不受影响）
@@ -345,19 +227,6 @@ class NotificationRouter:
         http 流与方法队列注册入口不见池路由、不打通道标签，任一通道清扫时
         一律随清（这些流量本就走控制面连接；保守全清好过漏清干等）。
         """
-        drained = [
-            (handle_id, registration)
-            for handle_id, registration in self._streams.items()
-            if registration.channel == channel
-        ]
-        for handle_id, registration in drained:
-            self._streams.pop(handle_id, None)
-            # 连接清扫合成的 failed 标记 server_settled=True：句柄随连接消亡
-            # （服务端断连即 close_all 句柄表），消费者不得再补 fs/close
-            self._push_terminal(
-                registration,
-                ReadStreamEvent(kind="failed", error=message, server_settled=True),
-            )
         for request_id, registration in list(self._http_streams.items()):
             self._http_streams.pop(request_id, None)
             self._push_http_terminal(
@@ -461,65 +330,3 @@ class NotificationRouter:
                 queue.put_nowait(event)
             except asyncio.QueueFull:  # 理论不可达；防御
                 pass
-
-    def _deliver_chunk(self, params: FsReadStreamChunkNotification) -> None:
-        registration = self._streams.get(params.handle_id)
-        if registration is None:
-            # 未知句柄（流已结束/已放弃）——丢弃，不算错误（对位 Rust 同名分支）
-            logger.debug(
-                "ignoring fs/readStream chunk for unknown handle %s", params.handle_id
-            )
-            return
-        event = ReadStreamEvent(kind="chunk", chunk=params.chunk)
-        try:
-            registration.queue.put_nowait(event)
-        except asyncio.QueueFull:
-            # try_send 背压：消费过慢宁可断流也不阻塞连接级通知分发；
-            # 断流表现为消费者收到 Failed（对位 Rust 的 channel 关闭 →
-            # UnexpectedEof）。本地合成终态（server_settled=False）——服务端
-            # 读句柄仍活着，消费者须按未收摊路径补发 fs/close（对位 Rust
-            # PushReadRegistration::drop 的 active=true 分支）
-            self._streams.pop(params.handle_id, None)
-            self._push_terminal(
-                registration,
-                ReadStreamEvent(
-                    kind="failed",
-                    error="fs/readStream consumer too slow: queue is full",
-                ),
-            )
-
-    def _finish_stream(self, params: FsReadStreamDoneNotification) -> None:
-        registration = self._streams.pop(params.handle_id, None)
-        if registration is None:
-            logger.debug(
-                "ignoring fs/readStream done for unknown handle %s", params.handle_id
-            )
-            return
-        if params.error is not None:
-            # 服务端错误终态（done 携带 error）：服务端已自行收摊
-            event = ReadStreamEvent(
-                kind="failed", error=params.error, server_settled=True
-            )
-        else:
-            event = ReadStreamEvent(kind="done", total_bytes=params.total_bytes)
-        self._push_terminal(registration, event)
-
-    def _push_terminal(
-        self, registration: _StreamRegistration, event: ReadStreamEvent
-    ) -> None:
-        """终止事件必须可达且**不丢数据块**（对位 Rust client.rs
-        `finish_fs_read_stream`）：每流恰好一个终止事件（路由已摘除，这是
-        该流的唯一残余推送）——满员时转异步 `put` 排队等位，慢消费者收尾
-        阶段可完整成全（收齐全部块后收到终止事件，total_bytes 校验通过）。
-
-        消费方已消失时任务挂起无害：asyncio.Queue 无对端关闭概念（Rust 侧
-        接收端消失 send 即败返回），挂起任务不耗资源，随事件循环终结连带
-        清理。任务登记 `_terminal_tasks` 台账持引用，防 GC 中途回收（路由器
-        无收尾路径、台账不落闸，spawn 的 None 返回不可达）。
-        """
-        try:
-            registration.queue.put_nowait(event)
-        except asyncio.QueueFull:
-            self._terminal_tasks.spawn(
-                registration.queue.put(event), name="terminal-event-put"
-            )

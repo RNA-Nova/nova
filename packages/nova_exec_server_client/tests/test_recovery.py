@@ -7,7 +7,6 @@ import asyncio
 import pytest
 from fake_transport import FakeTransport
 from nova_exec_protocol import InitializeResponse
-
 from nova_exec_server_client import (
     ConnectionError,
     ExecutorClient,
@@ -84,7 +83,7 @@ def make_managed(sink: list, strategy: ReconnectStrategy | None = FAST, **kwargs
 
     def factory() -> FakeTransport:
         transport = FakeTransport(
-            {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -129,7 +128,7 @@ async def test_caller_waits_during_recovery():
     """恢复期间的调用等待恢复结果（对位 RecoveryPolicy::Wait），不立即报错"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
     calls = 0
@@ -144,7 +143,7 @@ async def test_caller_waits_during_recovery():
             {
                 "initialize": {
                     "sessionId": "fake-session",
-                    "protocolVersion": "1.4",
+                    "protocolVersion": "2.0",
                 },
                 "echo": {"ok": True},
             }
@@ -202,7 +201,7 @@ async def test_unknown_session_fails_fast_without_retry():
         return InitializeResponse.model_validate(result)
 
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     # 首连用正常实例（无恢复语义），重连经 factory 产出必失败件
     managed = ManagedTransport(
@@ -230,14 +229,14 @@ async def test_session_mismatch_fails():
     """resume 返回的 sessionId 与既有一致性校验（对位 Rust initialize_rpc 检查）"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
 
     def bad_factory() -> FakeTransport:
         # 重连 fake 返回不同 sessionId → 协议违约
         transport = FakeTransport(
-            {"initialize": {"sessionId": "other-session", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "other-session", "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -270,7 +269,7 @@ async def test_already_attached_is_retried():
                 code=SESSION_ALREADY_ATTACHED,
             )
         else:
-            response = {"sessionId": "fake-session", "protocolVersion": "1.4"}
+            response = {"sessionId": "fake-session", "protocolVersion": "2.0"}
         transport = FakeTransport({"initialize": response})
         sink.append(transport)
         return transport
@@ -294,7 +293,7 @@ async def test_attempts_exhausted_fails():
     """重连尝试耗尽 → failed，后续调用 ConnectionError"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
     factory_calls = 0
@@ -344,7 +343,7 @@ async def test_disconnect_cancels_recovery():
     """恢复进行中主动 disconnect：恢复任务取消，状态归 disconnected"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
     calls = 0
@@ -377,7 +376,7 @@ async def test_client_explicit_resume_session_id_first_connect():
     """ExecutorClient 首连显式 resume：initialize 携带指定 resumeSessionId，
     服务端回到同一会话即建立（对位 Rust ConnectOptions.resume_session_id）"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "s-9", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "s-9", "protocolVersion": "2.0"}}
     )
     client = ExecutorClient(transport=transport, resume_session_id="s-9")
     await client.connect()
@@ -394,7 +393,7 @@ async def test_client_reconnect_none_disables_recovery():
 
     def factory() -> FakeTransport:
         transport = FakeTransport(
-            {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -482,30 +481,29 @@ async def test_request_recovery_without_strategy_fails():
 
 # =============================================================================
 # 恢复/清扫族语义（对位 Rust client_recovery.rs / client_refresh.rs /
-# client.rs finish_fs_read_stream）：恢复开始·失败·刷新退役三态清扫在途
+# client.rs HTTP body stream cleanup）：恢复开始·失败·刷新退役三态清扫在途
 # 推送工作、探针身份守卫、disconnect 会话终结、恢复错误分类
 # =============================================================================
 
 
 @pytest.mark.asyncio
 async def test_recovery_start_fails_in_flight_streams():
-    """恢复开始即清扫该通道挂起推送工作（对位 Rust recover 起手
-    fail_all_http_body_streams）：fs 读流消费者立即收终态失败而非干等——
-    恢复成功后旧流也不会续（服务端断连即 close_all fs 句柄表，resume 只对
-    process 重挂通知通道）"""
+    """恢复开始即清扫挂起 HTTP 消费者（对位 Rust recover 起手
+    fail_all_http_body_streams）：消费者立即收终态失败而非干等。"""
     sink: list[FakeTransport] = []
     router = NotificationRouter()
     managed = make_managed(
         sink, on_failed=lambda msg: router.fail_channel("control", msg)
     )
     await managed.connect()
-    queue = router.register_stream("h-1", channel="control")
+    queue = router.register_http_body_stream("h-1")
 
     sink[0].drop("test drop")
     # 恢复开始即收终态失败（不等恢复结果）
     event = await asyncio.wait_for(queue.get(), 1)
-    assert event.kind == "failed" and "disconnected" in event.error
-    assert "h-1" not in router._streams
+    assert event["params"]["done"] is True
+    assert "disconnected" in event["params"]["error"]
+    assert "h-1" not in router._http_streams
 
     # 恢复本身照常完成（resume 成功也不续流）
     for _ in range(100):
@@ -529,11 +527,12 @@ async def test_recovery_failure_fails_in_flight_streams():
         on_failed=lambda msg: router.fail_channel("control", msg),
     )
     await managed.connect()
-    queue = router.register_stream("h-1", channel="control")
+    queue = router.register_http_body_stream("h-1")
 
     sink[0].drop("test drop")
     event = await asyncio.wait_for(queue.get(), 1)
-    assert event.kind == "failed" and "disconnected" in event.error
+    assert event["params"]["done"] is True
+    assert "disconnected" in event["params"]["error"]
     for _ in range(100):
         if managed.state == "failed":
             break
@@ -544,18 +543,15 @@ async def test_recovery_failure_fails_in_flight_streams():
 
 @pytest.mark.asyncio
 async def test_fail_channel_cleans_http_streams_and_method_queues():
-    """fail_channel 清扫扩展（对位 Rust fail_all_in_flight_work）：除 fs 读流外，
+    """fail_channel 清扫扩展（对位 Rust fail_all_in_flight_work）：
     http 流式响应体收 done+error 合成终态、方法订阅队列收 error 终态事件——
     挂起消费者全部唤醒，不干等"""
     router = NotificationRouter()
-    fs_q = router.register_stream("h-1", channel="control")
     http_q = router.register_http_body_stream("r-1")
     method_q = router.register_method("network/policyDecision")
 
     router.fail_channel("control", "exec-server transport disconnected")
 
-    event = await asyncio.wait_for(fs_q.get(), 1)
-    assert event.kind == "failed"
     http_event = await asyncio.wait_for(http_q.get(), 1)
     assert http_event["method"] == "http/request/bodyDelta"
     assert http_event["params"]["done"] is True
@@ -577,12 +573,13 @@ async def test_refresh_connection_fails_in_flight_work():
         sink, on_failed=lambda msg: router.fail_channel("control", msg)
     )
     await managed.connect()
-    queue = router.register_stream("h-1", channel="control")
+    queue = router.register_http_body_stream("h-1")
 
     await managed.refresh_connection()
 
     event = await asyncio.wait_for(queue.get(), 1)
-    assert event.kind == "failed" and "replaced" in event.error
+    assert event["params"]["done"] is True
+    assert "replaced" in event["params"]["error"]
     assert managed.state == "connected"
     # 全新连接：不携带 resumeSessionId
     assert sink[1].requests[0][1].get("resumeSessionId") is None
@@ -619,7 +616,7 @@ async def test_explicit_resume_session_id_survives_pre_connect_disconnect():
     def factory() -> FakeTransport:
         # 假服务端如实回到被 resume 的会话（对位服务端 resume 语义）
         transport = FakeTransport(
-            {"initialize": {"sessionId": "s-9", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "s-9", "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -684,7 +681,7 @@ async def test_ws_auth_error_retried_until_recovery_timeout():
     WebSocketConnect{..} 全量可重试）：重试到恢复总时限再 failed，不一次判死"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
     attempts = 0
@@ -735,7 +732,7 @@ async def test_transport_closed_server_error_is_retryable():
                 server_message="JSON-RPC transport closed",
             )
         else:
-            response = {"sessionId": "fake-session", "protocolVersion": "1.4"}
+            response = {"sessionId": "fake-session", "protocolVersion": "2.0"}
         transport = FakeTransport({"initialize": response})
         sink.append(transport)
         return transport
@@ -782,7 +779,7 @@ async def test_same_code_other_message_not_retryable():
         return InitializeResponse.model_validate(result)
 
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     managed = ManagedTransport(
         factory, instance=first, handshake=handshake, strategy=FAST
@@ -911,7 +908,7 @@ async def test_request_recovery_fails_pending_synchronously():
 
     def factory() -> PendingAwareTransport:
         transport = PendingAwareTransport(
-            {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
         )
         sink.append(transport)
         return transport
@@ -960,7 +957,7 @@ async def test_retired_close_tasks_tracked_and_gathered_on_disconnect():
     def factory() -> FakeTransport:
         nonlocal made
         responses = {
-            "initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}
+            "initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}
         }
         # 前两条（将被退役）慢关；后续正常
         transport: FakeTransport = (
@@ -1014,13 +1011,13 @@ async def test_recovery_timeout_failure_message_backfilled():
     冒号后不留空原因"""
     sink: list[FakeTransport] = []
     first = FakeTransport(
-        {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
     )
     sink.append(first)
 
     def factory() -> FakeTransport:
         return HangingConnectTransport(
-            {"initialize": {"sessionId": "fake-session", "protocolVersion": "1.4"}}
+            {"initialize": {"sessionId": "fake-session", "protocolVersion": "2.0"}}
         )
 
     managed = ManagedTransport(
@@ -1047,7 +1044,7 @@ async def test_connect_install_failure_disconnects_transport():
     """connect() 的 _install 校验失败（resume 会话一致性违约）同样断开
     底层传输——与握手失败同路径收尾，不留半连接泄漏"""
     transport = FakeTransport(
-        {"initialize": {"sessionId": "other-session", "protocolVersion": "1.4"}}
+        {"initialize": {"sessionId": "other-session", "protocolVersion": "2.0"}}
     )
     sink: list[FakeTransport] = []
     managed = ManagedTransport(

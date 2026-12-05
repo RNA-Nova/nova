@@ -7,7 +7,7 @@
 ## 能力
 
 - **进程管理**：`process/start|read|write|terminate|signal`（含 PTY：start 传 `tty: true`）
-- **文件系统**：读/写/目录/删除/复制/遍历/元数据 + 大文件流式 `fs/readStream`（服务端推送分片）/ `fs/writeStream`（客户端分片推）
+- **文件系统**：读/写/目录/删除/复制/遍历/元数据 + 大文件分块 `fs/open` + `fs/readBlock` / `fs/writeBlock` + `fs/close`（客户端拉取、唯一句柄 ID）
 - **沙箱隔离**：macOS Seatbelt / Linux bubblewrap+landlock+seccomp / Windows restricted token——策略由客户端经 `process/start` 的 `sandbox` 参数逐请求下发
 - **托管网络沙箱**：进程网络经本地代理执法（域名名单 allow/deny + `network/policyRequest` 反向裁决 + `network/policyDecision` 审计通知）
 - **HTTP 代发**：`http/request`（缓冲/流式），`valueEnvVar` 凭据不跨线委派（执行端环境变量填值，敏感变量有保护名单拦截）
@@ -96,7 +96,7 @@ subprocess ↔ executor 同缝切换），工具契约不变。
 
 - Python SDK：`packages/nova_exec_server_client`（`ExecutorClient`，只做连接；
   传输双形态 + 恢复 + 控制/数据面分离 + 网络裁决回调）
-- 协议版本：`initialize` 响应携带 `protocolVersion`（major 不等即不兼容，当前 v1.13）
+- 协议版本：`initialize` 响应携带 `protocolVersion`（major 不等即不兼容，当前 v2.0）
 
 ## 开发
 
@@ -106,6 +106,17 @@ cargo test --workspace           # 测试（含 exec-server 端到端集成套�
 cargo test -p nova-exec-server --test initialize   # 单套件
 cargo run -p nova-exec-server-cli -- --listen ws://127.0.0.1:0     # 运行 CLI
 ```
+
+### Exec 节点安装包
+
+```sh
+pixi run -e dev python -m scripts.build_package --target aarch64-apple-darwin
+```
+
+生成 `target/packages/nova-exec-node-<version>-<target>/` 及对应压缩包：主程序、
+平台沙箱 helpers、`nova-path/rg|fd` 和 `nova-package.json`。安装包启动时由
+`install_context.rs` 校验布局并上报 `prependPathDirs`；开发构建没有 manifest 时
+该列表保持为空。打包脚本单测位于 `scripts/tests/`，全程使用临时文件，不触网。
 
 ### 集成测试基建（fork 自 codex exec-server）
 

@@ -24,19 +24,13 @@ use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
-use crate::protocol::FS_READ_STREAM_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
 use crate::protocol::FS_WALK_METHOD;
 use crate::protocol::FS_WRITE_BLOCK_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
-use crate::protocol::FS_WRITE_STREAM_CHUNK_METHOD;
-use crate::protocol::FS_WRITE_STREAM_DONE_METHOD;
-use crate::protocol::FS_WRITE_STREAM_METHOD;
 use crate::protocol::FsCloseParams;
 use crate::protocol::FsReadBlockParams;
 use crate::protocol::FsWriteBlockParams;
-use crate::protocol::FsWriteStreamChunkNotification;
-use crate::protocol::FsWriteStreamDoneParams;
 use crate::protocol::HTTP_REQUEST_METHOD;
 use crate::protocol::HttpRequestParams;
 use crate::protocol::INITIALIZE_METHOD;
@@ -54,11 +48,9 @@ use crate::protocol::WireFsGetMetadataParams;
 use crate::protocol::WireFsOpenParams;
 use crate::protocol::WireFsReadDirectoryParams;
 use crate::protocol::WireFsReadFileParams;
-use crate::protocol::WireFsReadStreamParams;
 use crate::protocol::WireFsRemoveParams;
 use crate::protocol::WireFsWalkParams;
 use crate::protocol::WireFsWriteFileParams;
-use crate::protocol::WireFsWriteStreamParams;
 use crate::protocol::WriteParams;
 use crate::rpc::RpcRouter;
 use crate::rpc::internal_error;
@@ -167,13 +159,6 @@ pub(crate) fn build_router() -> RpcRouter<ExecServerHandler> {
         },
     );
     router.request(
-        FS_READ_STREAM_METHOD,
-        |handler: Arc<ExecServerHandler>, params: WireFsReadStreamParams| async move {
-            let params = params.try_into_request(resolve_filesystem_sandbox)?;
-            handler.fs_read_stream(params).await
-        },
-    );
-    router.request(
         FS_CLOSE_METHOD,
         |handler: Arc<ExecServerHandler>, params: FsCloseParams| async move {
             handler.fs_close(params).await
@@ -184,25 +169,6 @@ pub(crate) fn build_router() -> RpcRouter<ExecServerHandler> {
         |handler: Arc<ExecServerHandler>, params: WireFsWriteFileParams| async move {
             let params = params.try_into_request(resolve_filesystem_sandbox)?;
             handler.fs_write_file(params).await
-        },
-    );
-    router.request(
-        FS_WRITE_STREAM_METHOD,
-        |handler: Arc<ExecServerHandler>, params: WireFsWriteStreamParams| async move {
-            let params = params.try_into_request(resolve_filesystem_sandbox)?;
-            handler.fs_write_stream(params).await
-        },
-    );
-    router.notification(
-        FS_WRITE_STREAM_CHUNK_METHOD,
-        |handler: Arc<ExecServerHandler>, params: FsWriteStreamChunkNotification| async move {
-            handler.fs_write_stream_chunk(params).await
-        },
-    );
-    router.request(
-        FS_WRITE_STREAM_DONE_METHOD,
-        |handler: Arc<ExecServerHandler>, params: FsWriteStreamDoneParams| async move {
-            handler.fs_write_stream_done(params).await
         },
     );
     router.request(

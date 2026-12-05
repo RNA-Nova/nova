@@ -299,8 +299,6 @@ async fn file_system_read_file_stream_returns_bounded_chunks(
             .try_collect::<Vec<_>>()
             .await?;
 
-        // nova 的 fs/readStream 以空块作结束哨兵，尺寸上界断言过滤空块
-        // （上游拉模式无哨兵——对位上游断言的语义等价写法）。
         assert!(
             chunks
                 .iter()
@@ -1101,7 +1099,7 @@ async fn environment_accessor_stream_outlives_permissions_snapshot(
 }
 
 /// A read deny keeps both ordinary and streaming reads from falling back to direct access.
-/// （对位 codex a4ee536f01 同名测试；fs/readStream 为 nova 自有通道，按同一纪律覆盖）
+/// （对位 codex a4ee536f01 同名测试；流式读取按同一纪律覆盖）
 #[tokio::test]
 async fn file_system_restricted_reads_require_sandbox() -> Result<()> {
     let file_system = LocalFileSystem::unsandboxed();

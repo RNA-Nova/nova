@@ -9,6 +9,7 @@ use nova_exec_server_protocol_core::models::PermissionProfile;
 use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy;
 use nova_exec_server_protocol_core::protocol::WritableRoot;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
+use nova_exec_server_utils_absolute_path::canonicalize_preserving_symlinks;
 
 use crate::SandboxType;
 use crate::compatibility_sandbox_policy_for_permission_profile;
@@ -377,7 +378,10 @@ pub fn resolve_windows_elevated_filesystem_overrides(
 }
 
 fn normalize_windows_override_path(path: &Path) -> std::result::Result<PathBuf, String> {
-    AbsolutePathBuf::from_absolute_path(dunce::simplified(path))
+    // split 写根本身按有效路径解析；legacy 也必须走同一规范化，否则 8.3 短路径
+    // 会让语义相同的集合被误判为不同。这里仅统一比较与 ACL 投影，不放宽 fail-closed。
+    let normalized = canonicalize_preserving_symlinks(path).map_err(|err| err.to_string())?;
+    AbsolutePathBuf::from_absolute_path(dunce::simplified(&normalized))
         .map(AbsolutePathBuf::into_path_buf)
         .map_err(|err| err.to_string())
 }

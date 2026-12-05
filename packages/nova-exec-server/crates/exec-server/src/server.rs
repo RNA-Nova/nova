@@ -55,7 +55,8 @@ pub async fn run_main_with_telemetry(
     request_dispatch_mode: RequestDispatchMode,
     websocket_auth: WebsocketAuthSettings,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // 对位 codex 39f4277087：接受连接前解析构建身份（启动期缓存）
+    // 对位 codex 39f4277087：接受连接前解析安装布局与构建身份（启动期缓存）
+    build_identity::validate_install_context()?;
     std::sync::LazyLock::force(&build_identity::PROVIDER_ID);
     transport::run_transport(
         listen_url,

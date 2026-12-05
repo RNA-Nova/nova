@@ -87,4 +87,7 @@ pub use rpc::*;
 ///        minor 纪律，向后兼容）。同批落地沙箱完整性检查（对位 codex
 ///        11da6b9edc/3342ee8c07/d9960e12bb/b5c37c35fd/c2eb1f42a0/cba716c0f1），
 ///        纯观测遥测，不改变线上契约形状。
-pub const PROTOCOL_VERSION: &str = "1.13";
+/// 2.0 = 删除 Nova 自有推送式 readStream/writeStream 及 chunk/done 词汇，统一 codex
+///        fs/open + readBlock/writeBlock + close 的客户端拉取模型；公开 RPC 删除属于
+///        major 变更。
+pub const PROTOCOL_VERSION: &str = "2.0";

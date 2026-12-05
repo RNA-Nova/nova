@@ -7,7 +7,7 @@
 - **commit**：`39f427708738953ac01c40c3d9351236e8ea21c0`
 - **上游时间**：2026-10-08 20:49 +0000
 - **nova 侧状态**：追新批至此锚点全部清零（批次 1+2 十四项安全修复、A 档七件、
-  spawn 管线换代、C+D 完整性全链、d6fb836f31 尾巴，协议 v1.13，CI 八腿全绿）。
+  spawn 管线换代、C+D 完整性全链、d6fb836f31 尾巴，协议 v2.0，CI 八腿全绿）。
   随后两批落地：MXC SDK 1.0.0 迁移（`a0962223`）、RS 迁移完备批（`6263f495`——
   权限词汇全量 + PID 命名空间旋钮 + launcher `--as-pid-1` 条件化存量修正）。
 - **原则修正（用户拍板）**：迁移完备优先——引擎先备全量词汇，工具体系升级
@@ -71,15 +71,15 @@
   `NOVA_EXEC_SERVER_EXIT_ON_STDIN_CLOSE=1`，并把子进程 stdin 保持为父进程私管，
   父进程死亡/管道关闭时 executor 收到 EOF 退出（对位 ParentLifetime::StdinPipe）。
   spawn 回归断言同时覆盖环境变量与 `stdin=PIPE`。
-- **句柄表 per-id 在飞预约层**（`file_handle.rs` 模块头注释在案）：并发同名
-  ID 的打开在碰文件之前即拒（先到者胜）——codex 上游仅靠落表复查（后到者
-  胜，败者的开门副作用已发生）。nova 有意多加的一层加固，消除败者截断
-  副作用；行为差异方向是收紧而非放宽。
-- **推送式 fs/readStream 断线/放弃语义**（nova 自有通道，锚点为拉循环）：
-  推送路由按 handle_id 键控；客户端放弃即 best-effort fs/close（对位锚点
-  拉模式的 drop 收摊）；close→同名重开的代际防护已升级为**每条目操作锁**——
-  读通知/写落盘与 close/reopen 串行化，原“代际判定与阻塞 notify 间隔”残余
-  窗口已闭合（不再需要协议级流令牌）。写侧单块在飞窗口同样由该锁闭合。
+- **自有推送流已删除**：Nova 不再维护 `fs/readStream` / `fs/writeStream`、
+  chunk/done 通知、后台流任务或写流背压队列。统一使用锚点的
+  `fs/open + readBlock/writeBlock + close` 客户端拉取模型；每次打开使用唯一 ID，
+  客户端控制 offset 与消费节奏。per-id 预约、代际、操作锁及未收尾的流状态机
+  均不再保留。协议因此升 major 至 2.0。
+- **Exec 节点安装布局已落地**：`scripts/build_package.py` 按 codex package builder
+  生成 `bin + nova-resources + nova-path + nova-package.json`；`install_context.rs`
+  识别安装包并上报真实 `prependPathDirs`，开发构建继续为空。`providerId` 的
+  build-stamp 已在 `server/build_identity.rs` 实现，不再属于缺口。
 - **prewarm_shell_snapshot 裁点**：锚点 `process.rs` trait 默认方法 +
   `local_process.rs` 实现 + `CapturePurpose::Prewarm` + 3 个用例——锚点
   唯一生产调用方在 codex core（unified_exec，未镜像面）；nova 无进程内

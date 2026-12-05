@@ -34,6 +34,8 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+// 这组用例共享进程级系统代理路由缓存与测试环境，默认并行会相互抢路由，必须串行。
+
 /// HTTP request captured by the ad-hoc TCP server in these integration tests.
 #[derive(Debug)]
 struct CapturedHttpRequest {
@@ -47,6 +49,7 @@ struct CapturedHttpRequest {
 /// HTTP request through the runner and returns the complete response body in
 /// the JSON-RPC response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> {
     // Phase 1: start exec-server and complete the JSON-RPC handshake.
     // valueEnvVar 头由执行端环境变量填值（凭据不跨线委派）——
@@ -144,6 +147,7 @@ async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_omits_url_fragment() -> anyhow::Result<()> {
     let mut server = exec_server().await?;
     initialize_exec_server(&mut server).await?;
@@ -186,6 +190,7 @@ async fn exec_server_http_request_omits_url_fragment() -> anyhow::Result<()> {
 /// What this tests: a configured system-proxy factory survives the complete
 /// executor transport, processor, and handler chain for delegated HTTP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_uses_configured_system_proxy() -> anyhow::Result<()> {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_url = format!("http://{}", proxy_listener.local_addr()?);
@@ -244,6 +249,7 @@ async fn exec_server_http_request_uses_configured_system_proxy() -> anyhow::Resu
 /// What this tests: delegated HTTP preserves WHATWG IDNA normalization before
 /// selecting a configured system-proxy route.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_normalizes_unicode_hostname() -> anyhow::Result<()> {
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_url = format!("http://{}", proxy_listener.local_addr()?);
@@ -309,6 +315,7 @@ async fn exec_server_http_request_normalizes_unicode_hostname() -> anyhow::Resul
 /// What this tests: OAuth callers can inspect redirect responses without the
 /// executor following the Location header.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_can_stop_at_redirects() -> anyhow::Result<()> {
     let mut server = exec_server().await?;
     initialize_exec_server(&mut server).await?;
@@ -364,6 +371,7 @@ async fn exec_server_http_request_can_stop_at_redirects() -> anyhow::Result<()> 
 /// What this tests: the executor follows redirects when the HTTP request
 /// explicitly selects the redirect-following client pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_can_follow_redirects() -> anyhow::Result<()> {
     let mut server = exec_server().await?;
     initialize_exec_server(&mut server).await?;
@@ -428,6 +436,7 @@ async fn exec_server_http_request_can_follow_redirects() -> anyhow::Result<()> {
 /// response headers immediately and stream the response body as ordered
 /// `http/request/bodyDelta` notifications.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_streams_response_body_notifications() -> anyhow::Result<()> {
     // Phase 1: start exec-server and complete the JSON-RPC handshake.
     let mut server = exec_server().await?;
@@ -518,6 +527,7 @@ async fn exec_server_http_request_streams_response_body_notifications() -> anyho
 /// What this tests: streamed `requestId`s stay reserved until the body stream
 /// finishes, so a second in-flight request cannot reuse the same id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_rejects_duplicate_stream_request_ids() -> anyhow::Result<()> {
     let mut server = exec_server().await?;
     initialize_exec_server(&mut server).await?;
@@ -597,6 +607,7 @@ async fn exec_server_http_request_rejects_duplicate_stream_request_ids() -> anyh
 /// What this tests: omitting `timeoutMs` leaves the request unbounded, while
 /// an explicit short timeout still fails the same delayed response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()> {
     let mut server = exec_server().await?;
     initialize_exec_server(&mut server).await?;
@@ -893,6 +904,7 @@ fn response_header(headers: &[HttpHeader], name: &str) -> Option<String> {
 /// exec_server_http_request_rejects_protected_environment_headers）——
 /// 名单内一律 -32602 拒绝且本地监听零连接（请求没有真的发出去）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(http_request)]
 async fn exec_server_http_request_rejects_protected_environment_headers() -> anyhow::Result<()> {
     let mut server = exec_server_with_env(
         [(

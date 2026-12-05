@@ -46,7 +46,7 @@ mod file_stream;
 type InFlightMetadataRequest = OnceCell<Result<FileMetadata, Arc<io::Error>>>;
 
 /// 以 [`ExecServerClient`] 为后座的 [`ExecutorFileSystem`] 适配：fs/* 请求经
-/// JSON-RPC 到达执行端，fs/readStream 走服务端推送。
+/// JSON-RPC 到达执行端，fs/open + fs/readBlock 由客户端逐块拉取。
 pub struct RemoteFileSystem {
     client: LazyRemoteExecServerClient,
     metadata_requests: Mutex<HashMap<PathUri, Arc<InFlightMetadataRequest>>>,
@@ -107,14 +107,10 @@ impl RemoteFileSystem {
         path: &PathUri,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<FileSystemReadStream> {
-        // 走 fs/readStream 推送模式：服务端逐块推送，平台沙箱经服务端沙箱
-        // 开门（fd 传递）同样支持；优于 fs/open+readBlock 拉模式（每块一个
-        // 往返，且不支持沙箱）。
+        // 对位 codex：每次打开使用唯一 ID，由客户端经 readBlock 逐块拉取。
         trace!("remote fs read_file_stream");
         let client = self.client.get().await.map_err(map_remote_error)?;
-        // 对位 codex 841b5490b2：cwd 语义由线上 policyContext 承载，客户端不再
-        // 省略——直接借引用，发送端克隆。
-        file_stream::open_push(client.clone(), path.clone(), sandbox).await
+        file_stream::open(client.clone(), path.clone(), sandbox).await
     }
 
     async fn write_file(

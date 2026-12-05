@@ -52,7 +52,7 @@ RpcClientEvent::Disconnected 驱动 request_recovery）。
 - 客户端入站限流三档（PROTOCOL v1.7，对位 Rust
   client_inbound_request_limit.rs，WS/stdio 双侧生效）：反向请求/未知
   通知/畸形消息 8KiB；数据面通知（process/output|exited|closed、
-  http/request/bodyDelta）2MiB；fs/readStream/chunk 8MiB；响应/错误
+  http/request/bodyDelta）2MiB；响应/错误
   不受类别限流（仍受传输层单消息上限约束）。超限即断开连接
 - 畸形消息零容忍：JSON 解析失败/形状非法即连接级致命（对位 Rust
   rpc.rs MalformedMessage → 断开+恢复），不静默吞
@@ -75,7 +75,6 @@ from .gate import (
     _DATA_PLANE_NOTIFICATION_METHODS,
     MAX_CLIENT_INBOUND_NOTIFICATION_LEN,
     MAX_CLIENT_INBOUND_REQUEST_LEN,
-    MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN,
     MAX_JSONRPC_VALUE_NODES,
     NETWORK_POLICY_DENIAL_REASON,
     _gate_inbound_message,
@@ -105,7 +104,6 @@ __all__ = [
     # 入站闸门与限流常量（gate.py）
     "MAX_CLIENT_INBOUND_REQUEST_LEN",
     "MAX_CLIENT_INBOUND_NOTIFICATION_LEN",
-    "MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN",
     "MAX_JSONRPC_VALUE_NODES",
     "NETWORK_POLICY_DENIAL_REASON",
     "_DATA_PLANE_NOTIFICATION_METHODS",

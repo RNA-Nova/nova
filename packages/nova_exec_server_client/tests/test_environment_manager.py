@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 from fake_transport import FakeTransport
-
 from nova_exec_server_client import (
     ConfigError,
     ExecutorClient,
@@ -61,7 +60,7 @@ class TestStatus:
         Environment::status——可调 client 逐次实况探测，不给缓存的健康结果）"""
         transport = FakeTransport(
             {
-                "initialize": {"sessionId": "s", "protocolVersion": "1.13"},
+                "initialize": {"sessionId": "s", "protocolVersion": "2.0"},
                 "environment/status": {"status": "ready"},
             }
         )
@@ -81,7 +80,7 @@ class TestStatus:
         """探活失败即报 DISCONNECTED 并带原因——不按本地状态机缓存报 CONNECTED"""
         transport = FakeTransport(
             {
-                "initialize": {"sessionId": "s", "protocolVersion": "1.13"},
+                "initialize": {"sessionId": "s", "protocolVersion": "2.0"},
                 "environment/status": ConnectionError("probe boom"),
             }
         )

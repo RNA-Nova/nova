@@ -116,6 +116,7 @@ impl ReservedListenerSet {
             })
     }
 
+    #[cfg(target_os = "windows")]
     pub(super) fn into_listeners(self) -> (StdTcpListener, Option<StdTcpListener>) {
         (self.http_listener, self.socks_listener)
     }

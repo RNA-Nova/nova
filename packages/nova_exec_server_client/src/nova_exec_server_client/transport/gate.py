@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 from nova_exec_protocol import (
-    FS_READ_STREAM_CHUNK,
     HTTP_REQUEST_BODY_DELTA,
     PROCESS_CLOSED,
     PROCESS_EXITED,
@@ -21,10 +20,6 @@ from nova_exec_protocol import (
 MAX_CLIENT_INBOUND_REQUEST_LEN = 8 * 1024
 #: 数据面通知（process/output|exited|closed、http/request/bodyDelta）的放宽档
 MAX_CLIENT_INBOUND_NOTIFICATION_LEN = 2 * 1024 * 1024
-#: nova 扩展数据面 fs/readStream/chunk 的放宽档（协议最大块 4MiB +
-#: base64/分帧余量，对位 Rust MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN）
-MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN = 8 * 1024 * 1024
-
 #: 数据面通知放宽档的方法名单（对位 Rust 的豁免 matches!）
 _DATA_PLANE_NOTIFICATION_METHODS = frozenset(
     {PROCESS_OUTPUT, PROCESS_EXITED, PROCESS_CLOSED, HTTP_REQUEST_BODY_DELTA}
@@ -123,8 +118,6 @@ def _inbound_message_limit(message: dict) -> int | None:
         return None
     if message.get("id") is not None:
         return MAX_CLIENT_INBOUND_REQUEST_LEN
-    if method == FS_READ_STREAM_CHUNK:
-        return MAX_FS_READ_STREAM_CHUNK_NOTIFICATION_LEN
     if method in _DATA_PLANE_NOTIFICATION_METHODS:
         return MAX_CLIENT_INBOUND_NOTIFICATION_LEN
     return MAX_CLIENT_INBOUND_REQUEST_LEN

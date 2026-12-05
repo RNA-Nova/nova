@@ -35,6 +35,7 @@ pixi run -e dev test-harness
 pixi run -e dev test-server
 pixi run -e dev test-protocol
 pixi run -e dev test-executor-client
+pixi run -e dev test-exec-package
 pixi run -e dev test-coding
 pixi run -e dev test-all
 

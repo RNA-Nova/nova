@@ -583,7 +583,7 @@ async fn file_system_elevated_relative_read_denial_uses_policy_cwd(
         )
     );
     assert!(
-        denied.to_string().contains("Access is denied"),
+        denied.to_string().contains("os error 5"),
         "expected Windows access denial, got: {denied}"
     );
     Ok(())

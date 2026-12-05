@@ -8,8 +8,6 @@ from nova_exec_protocol import (
     FileSystemSandboxContext,
     FsReadBlockResponse,
     FsReadFileResponse,
-    FsReadStreamChunkNotification,
-    FsReadStreamParams,
     InitializeParams,
     ProcessOutputChunk,
     ProcessOutputDeltaNotification,
@@ -53,7 +51,7 @@ def test_initialize_response_with_environment_info():
                 "platformOs": "macos",
                 "temporaryDirectories": ["file:///tmp"],
                 "tempDir": "file:///tmp",
-                "capabilities": {"readStream": True},
+                "capabilities": {"sandboxedFileStreaming": True},
             },
         }
     )
@@ -161,18 +159,6 @@ def test_process_output_chunk_decode():
         }
     )
     assert chunk.chunk == b"hello"
-
-
-def test_fs_read_stream_params():
-    """测试流式读取参数序列化"""
-    params = FsReadStreamParams(
-        handleId="test",
-        path="file:///tmp/test.txt",
-        blockSize=256 * 1024,
-    )
-    data = params.model_dump(by_alias=True)
-    assert data["handleId"] == "test"
-    assert data["blockSize"] == 256 * 1024
 
 
 def test_file_metadata():
@@ -722,9 +708,6 @@ def test_network_policy_request_port_is_u16():
             processId="p", seq=1, stream="stdout", chunk=value
         ),
         lambda value: FsReadBlockResponse(chunk=value, eof=False),
-        lambda value: FsReadStreamChunkNotification(
-            handleId="h", seq=1, chunk=value, eof=False
-        ),
     ],
 )
 def test_binary_chunks_have_symmetric_base64_roundtrip(factory):
@@ -767,7 +750,10 @@ def test_process_and_fs_fields_reject_out_of_contract_scalars():
 
 
 def test_permission_variants_match_rust_literal_shapes():
-    from nova_exec_protocol import ExecManagedFileSystemPermissions, ExecPermissionProfile
+    from nova_exec_protocol import (
+        ExecManagedFileSystemPermissions,
+        ExecPermissionProfile,
+    )
     from pydantic import TypeAdapter
 
     profiles = TypeAdapter(ExecPermissionProfile)
