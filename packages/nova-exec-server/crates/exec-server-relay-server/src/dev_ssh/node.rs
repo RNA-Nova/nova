@@ -9,6 +9,7 @@ use http::HeaderValue;
 use http::header::AUTHORIZATION;
 use nova_exec_server_http_client::HttpClientFactory;
 use nova_exec_server_http_client::OutboundProxyPolicy;
+use nova_exec_server_utils_rustls_provider::ensure_rustls_crypto_provider;
 use nova_exec_server_websocket_client::WebSocketConnector;
 use nova_exec_server_websocket_client::WebSocketTlsMode;
 use tokio::io::AsyncReadExt as _;
@@ -57,6 +58,7 @@ impl DevSshNodeConfig {
 }
 
 pub async fn run_dev_ssh_node(config: DevSshNodeConfig) -> anyhow::Result<()> {
+    ensure_rustls_crypto_provider();
     let mut url = url::Url::parse(&config.registry_url).context("invalid Registry URL")?;
     let scheme = match url.scheme() {
         "http" => "ws",
@@ -79,6 +81,10 @@ pub async fn run_dev_ssh_node(config: DevSshNodeConfig) -> anyhow::Result<()> {
     )?
     .with_tcp_nodelay();
     let (socket, _) = connector.connect(request, web_socket_config()).await?;
+    tracing::info!(
+        environment_id = %config.environment_id,
+        "dev-ssh node connected to Relay"
+    );
     let (mut socket_outgoing, mut socket_incoming) = socket.split();
     let (outgoing, mut outgoing_rx) = mpsc::channel::<DevSshFrame>(NODE_OUTPUT_CAPACITY);
     let mut streams: HashMap<String, mpsc::Sender<Vec<u8>>> = HashMap::new();
@@ -96,6 +102,11 @@ pub async fn run_dev_ssh_node(config: DevSshNodeConfig) -> anyhow::Result<()> {
                         let frame = DevSshFrame::decode(bytes.as_ref())?;
                         match frame.body {
                             Some(dev_ssh_frame::Body::Open(_)) => {
+                                tracing::info!(
+                                    stream_id = %frame.stream_id,
+                                    target = %config.target,
+                                    "dev-ssh node received target open request"
+                                );
                                 tasks.retain(|task| !task.is_finished());
                                 if streams.len() >= MAX_NODE_STREAMS || streams.contains_key(&frame.stream_id) {
                                     outgoing.send(DevSshFrame::open_result(
@@ -156,15 +167,18 @@ async fn run_node_stream(
         match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
             Ok(Ok(socket)) => socket,
             Ok(Err(error)) => {
+                let diagnostic = safe_diagnostic(error);
+                tracing::warn!(stream_id = %stream_id, error = %diagnostic, "dev-ssh target connection failed");
                 let _ = outgoing
                     .send(DevSshFrame::open_result(
                         stream_id,
-                        Some(safe_diagnostic(error)),
+                        Some(diagnostic),
                     ))
                     .await;
                 return;
             }
             Err(_) => {
+                tracing::warn!(stream_id = %stream_id, "dev-ssh target connection timed out");
                 let _ = outgoing
                     .send(DevSshFrame::open_result(
                         stream_id,
@@ -174,6 +188,7 @@ async fn run_node_stream(
                 return;
             }
         };
+    tracing::info!(stream_id = %stream_id, target = %target, "dev-ssh target connected");
     if outgoing
         .send(DevSshFrame::open_result(stream_id.clone(), None))
         .await

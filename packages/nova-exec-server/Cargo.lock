@@ -3151,6 +3151,7 @@ dependencies = [
  "nova-exec-server-relay-protocol",
  "nova-exec-server-utils-home-dir",
  "nova-exec-server-utils-path-uri",
+ "nova-exec-server-utils-rustls-provider",
  "nova-exec-server-websocket-client",
  "pretty_assertions",
  "prost",

@@ -9,6 +9,7 @@ use nova_exec_server_http_client::ClientRouteClass;
 use nova_exec_server_http_client::HttpClientFactory;
 use nova_exec_server_http_client::OutboundProxyPolicy;
 use nova_exec_server_http_client::RouteAwareClientPool;
+use nova_exec_server_utils_rustls_provider::ensure_rustls_crypto_provider;
 use nova_exec_server_websocket_client::WebSocketConnection;
 use nova_exec_server_websocket_client::WebSocketConnector;
 use nova_exec_server_websocket_client::WebSocketTlsMode;
@@ -141,6 +142,7 @@ where
 }
 
 async fn connect_client(config: &DevSshClientConfig) -> anyhow::Result<WebSocketConnection> {
+    ensure_rustls_crypto_provider();
     let mut url = url::Url::parse(&config.registry_url)?;
     if !matches!(url.scheme(), "http" | "https") {
         anyhow::bail!("dev-ssh Registry URL must use HTTP(S)");

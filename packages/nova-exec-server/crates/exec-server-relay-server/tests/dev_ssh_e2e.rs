@@ -148,13 +148,22 @@ async fn exercise_client(config: DevSshClientConfig, payload: &[u8]) -> anyhow::
     let (connecting, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
     let local = connecting?;
     let (socket, _) = accepted?;
-    let client_task = tokio::spawn(run_dev_ssh_tcp(config, socket));
+    let mut client_task = tokio::spawn(run_dev_ssh_tcp(config, socket));
     let (mut reader, mut writer) = local.into_split();
     writer.write_all(payload).await?;
     let mut response = vec![0_u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut response))
-        .await
-        .context("dev-ssh response timed out")??;
+    tokio::select! {
+        read = tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut response)) => {
+            read.context("dev-ssh response timed out")??;
+        }
+        result = &mut client_task => {
+            match result {
+                Ok(Ok(())) => anyhow::bail!("dev-ssh client closed before the response"),
+                Ok(Err(error)) => return Err(error.context("dev-ssh client failed before the response")),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     assert_eq!(response, payload);
     writer.shutdown().await?;
     tokio::time::timeout(Duration::from_secs(5), client_task)

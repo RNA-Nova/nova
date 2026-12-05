@@ -46,6 +46,7 @@ nova-exec-server-relay-protocol = { workspace = true }
 nova-exec-server-http-client = { workspace = true }
 nova-exec-server-websocket-client = { workspace = true }
 nova-exec-server-utils-home-dir = { workspace = true }
+nova-exec-server-utils-rustls-provider = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
