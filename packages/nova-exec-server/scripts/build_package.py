@@ -20,6 +20,7 @@ from scripts.package_layout import (
     sha256_file,
     target_spec,
 )
+from scripts.source_build import build_fd_from_source
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 DOTSLASH_DIR = Path(__file__).with_name("dotslash")
@@ -124,10 +125,13 @@ def resolve_packaged_binary(
         artifact_label=name,
         cache_dir=cache_dir / f"{spec.target}-{name}",
         dest_name=spec.binary_name(name),
+        missing_ok=True,
     )
-    if binary is None:
-        raise RuntimeError(f"{name} is required for target {spec.target}")
-    return binary
+    if binary is not None:
+        return binary
+    if name == "fd" and spec.target == "x86_64-apple-darwin":
+        return build_fd_from_source(spec, cache_dir / "source-build")
+    raise RuntimeError(f"{name} is required for target {spec.target}")
 
 
 def _read_cli_version() -> str:
