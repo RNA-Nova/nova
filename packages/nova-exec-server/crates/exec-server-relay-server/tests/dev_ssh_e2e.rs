@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::SinkExt as _;
 use http::HeaderValue;
 use http::header::AUTHORIZATION;
 use nova_exec_server_relay_server::DevSshClientConfig;
@@ -16,7 +17,10 @@ use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::accept_async;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -208,7 +212,13 @@ async fn stale_node_scenario() -> anyhow::Result<()> {
         HeaderValue::from_str(&format!("Bearer {}", tokens.node_token))?,
     );
     let (stale_socket, _) = connect_async(stale_request).await?;
-    assert!(dev_router.node_online("windows-dev"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !dev_router.node_online("windows-dev") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("stale dev-ssh node did not become online")?;
 
     let registry_url = format!("http://{address}");
     let duplicate = tokio::time::timeout(
@@ -264,6 +274,44 @@ async fn stale_node_scenario() -> anyhow::Result<()> {
         "a revoked replacement node must fail its reconnect attempt"
     );
     target_task.await??;
+    server_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_ssh_node_reconnects_after_first_session_error() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (connected_tx, mut connected_rx) = mpsc::channel(2);
+    let server_task = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = accept_async(stream).await?;
+            if attempt == 0 {
+                socket.send(Message::Binary(vec![0xff].into())).await?;
+            } else {
+                socket.send(Message::Close(None)).await?;
+            }
+            connected_tx.send(()).await?;
+        }
+        anyhow::Ok(())
+    });
+
+    let node_task = tokio::spawn(run_dev_ssh_node(DevSshNodeConfig::new(
+        format!("http://{address}"),
+        "windows-dev".to_string(),
+        "test-node-token".to_string(),
+        "127.0.0.1:22".parse()?,
+    )?));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        connected_rx.recv().await;
+        connected_rx.recv().await;
+    })
+    .await
+    .context("dev-ssh node did not reconnect after a session error")?;
+
+    node_task.abort();
     server_task.abort();
     Ok(())
 }

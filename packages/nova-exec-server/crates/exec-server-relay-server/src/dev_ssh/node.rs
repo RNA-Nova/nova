@@ -65,7 +65,7 @@ pub async fn run_dev_ssh_node(config: DevSshNodeConfig) -> anyhow::Result<()> {
     let mut established = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
     loop {
-        match run_dev_ssh_node_session(&config).await {
+        match run_dev_ssh_node_session(&config, &mut established).await {
             Ok(()) => {
                 established = true;
                 tracing::warn!(
@@ -99,7 +99,10 @@ fn is_permanent_connect_error(error: &anyhow::Error) -> bool {
     })
 }
 
-async fn run_dev_ssh_node_session(config: &DevSshNodeConfig) -> anyhow::Result<()> {
+async fn run_dev_ssh_node_session(
+    config: &DevSshNodeConfig,
+    established: &mut bool,
+) -> anyhow::Result<()> {
     let mut url = url::Url::parse(&config.registry_url).context("invalid Registry URL")?;
     let scheme = match url.scheme() {
         "http" => "ws",
@@ -122,6 +125,7 @@ async fn run_dev_ssh_node_session(config: &DevSshNodeConfig) -> anyhow::Result<(
     )?
     .with_tcp_nodelay();
     let (socket, _) = connector.connect(request, web_socket_config()).await?;
+    *established = true;
     tracing::info!(
         environment_id = %config.environment_id,
         "dev-ssh node connected to Relay"
