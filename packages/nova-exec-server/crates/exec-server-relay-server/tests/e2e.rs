@@ -49,6 +49,8 @@ async fn nova_registry_rendezvous_and_noise_endpoints_execute_a_real_process() {
         database_path: directory.path().join("unused.sqlite3"),
         public_url: None,
         authorization_check_interval: Duration::from_millis(50),
+        dev_ssh_ping_interval: Duration::from_secs(15),
+        dev_ssh_idle_timeout: Duration::from_secs(45),
     };
     let app = build_router(
         config,

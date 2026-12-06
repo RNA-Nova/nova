@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router as AxumRouter;
@@ -183,8 +184,21 @@ async fn serve_node(
     let mut authorization_check = tokio::time::interval(state.config.authorization_check_interval);
     authorization_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     authorization_check.tick().await;
+    let mut heartbeat = tokio::time::interval(state.config.dev_ssh_ping_interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    let mut last_inbound = Instant::now();
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if last_inbound.elapsed() >= state.config.dev_ssh_idle_timeout {
+                    tracing::warn!(environment_id = %environment_id, "dev-ssh node heartbeat timed out");
+                    break;
+                }
+                if socket_outgoing.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             _ = authorization_check.tick() => {
                 match state.registry.dev_ssh_node_authorized(environment_id.clone(), token.clone()).await {
                     Ok(true) => {}
@@ -200,8 +214,10 @@ async fn serve_node(
             }
             message = socket_incoming.next() => {
                 let Some(message) = message else { break; };
+                let Ok(message) = message else { break; };
+                last_inbound = Instant::now();
                 match message {
-                    Ok(Message::Binary(bytes)) => {
+                    Message::Binary(bytes) => {
                         let Ok(frame) = DevSshFrame::decode(bytes.as_ref()) else { break; };
                         if matches!(&frame.body, Some(dev_ssh_frame::Body::Open(_))) {
                             break;
@@ -219,12 +235,11 @@ async fn serve_node(
                             Err(_) => break,
                         }
                     }
-                    Ok(Message::Ping(payload)) => {
+                    Message::Ping(payload) => {
                         if socket_outgoing.send(Message::Pong(payload)).await.is_err() { break; }
                     }
-                    Ok(Message::Pong(_)) => {}
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    Ok(Message::Text(_)) => break,
+                    Message::Pong(_) => {}
+                    Message::Close(_) | Message::Text(_) => break,
                 }
             }
         }

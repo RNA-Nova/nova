@@ -8,6 +8,8 @@ use clap::Subcommand;
 use nova_exec_server_relay_server::Registry;
 use nova_exec_server_relay_server::RelayServerConfig;
 use nova_exec_server_relay_server::run_server;
+use nova_exec_server_relay_server::server::DEFAULT_DEV_SSH_IDLE_TIMEOUT;
+use nova_exec_server_relay_server::server::DEFAULT_DEV_SSH_PING_INTERVAL;
 
 #[derive(Debug, Parser)]
 #[command(name = "nova-exec-relay-server")]
@@ -87,6 +89,8 @@ async fn main() -> Result<()> {
                 authorization_check_interval: Duration::from_secs_f64(
                     authorization_check_interval_sec,
                 ),
+                dev_ssh_ping_interval: DEFAULT_DEV_SSH_PING_INTERVAL,
+                dev_ssh_idle_timeout: DEFAULT_DEV_SSH_IDLE_TIMEOUT,
             })
             .await?;
         }

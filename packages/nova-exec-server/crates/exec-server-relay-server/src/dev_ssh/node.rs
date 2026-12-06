@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
@@ -27,6 +28,8 @@ use super::web_socket_config;
 const MAX_NODE_STREAMS: usize = 64;
 const STREAM_INPUT_CAPACITY: usize = 32;
 const NODE_OUTPUT_CAPACITY: usize = 256;
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct DevSshNodeConfig {
@@ -59,6 +62,44 @@ impl DevSshNodeConfig {
 
 pub async fn run_dev_ssh_node(config: DevSshNodeConfig) -> anyhow::Result<()> {
     ensure_rustls_crypto_provider();
+    let mut established = false;
+    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
+    loop {
+        match run_dev_ssh_node_session(&config).await {
+            Ok(()) => {
+                established = true;
+                tracing::warn!(
+                    environment_id = %config.environment_id,
+                    "dev-ssh node connection closed; reconnecting"
+                );
+                reconnect_delay = INITIAL_RECONNECT_DELAY;
+            }
+            Err(error) => {
+                if !established || is_permanent_connect_error(&error) {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    environment_id = %config.environment_id,
+                    error = %error,
+                    "dev-ssh node connection lost; reconnecting"
+                );
+            }
+        }
+        tokio::time::sleep(reconnect_delay).await;
+        reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+fn is_permanent_connect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let Some(error) = cause.downcast_ref::<TungsteniteError>() else {
+            return false;
+        };
+        matches!(error, TungsteniteError::Http(response) if response.status().is_client_error())
+    })
+}
+
+async fn run_dev_ssh_node_session(config: &DevSshNodeConfig) -> anyhow::Result<()> {
     let mut url = url::Url::parse(&config.registry_url).context("invalid Registry URL")?;
     let scheme = match url.scheme() {
         "http" => "ws",
@@ -163,31 +204,29 @@ async fn run_node_stream(
     outgoing: mpsc::Sender<DevSshFrame>,
     mut input: mpsc::Receiver<Vec<u8>>,
 ) {
-    let socket =
-        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target)).await {
-            Ok(Ok(socket)) => socket,
-            Ok(Err(error)) => {
-                let diagnostic = safe_diagnostic(error);
-                tracing::warn!(stream_id = %stream_id, error = %diagnostic, "dev-ssh target connection failed");
-                let _ = outgoing
-                    .send(DevSshFrame::open_result(
-                        stream_id,
-                        Some(diagnostic),
-                    ))
-                    .await;
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(stream_id = %stream_id, "dev-ssh target connection timed out");
-                let _ = outgoing
-                    .send(DevSshFrame::open_result(
-                        stream_id,
-                        Some("target connection timed out".to_string()),
-                    ))
-                    .await;
-                return;
-            }
-        };
+    let socket = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(target))
+        .await
+    {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(error)) => {
+            let diagnostic = safe_diagnostic(error);
+            tracing::warn!(stream_id = %stream_id, error = %diagnostic, "dev-ssh target connection failed");
+            let _ = outgoing
+                .send(DevSshFrame::open_result(stream_id, Some(diagnostic)))
+                .await;
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(stream_id = %stream_id, "dev-ssh target connection timed out");
+            let _ = outgoing
+                .send(DevSshFrame::open_result(
+                    stream_id,
+                    Some("target connection timed out".to_string()),
+                ))
+                .await;
+            return;
+        }
+    };
     tracing::info!(stream_id = %stream_id, target = %target, "dev-ssh target connected");
     if outgoing
         .send(DevSshFrame::open_result(stream_id.clone(), None))

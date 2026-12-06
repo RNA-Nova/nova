@@ -41,6 +41,8 @@ use crate::rendezvous::RendezvousRouter;
 use crate::rendezvous::Role;
 
 const MAX_RELAY_WEBSOCKET_MESSAGE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_DEV_SSH_PING_INTERVAL: Duration = Duration::from_secs(15);
+pub const DEFAULT_DEV_SSH_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug)]
 pub struct RelayServerConfig {
@@ -49,6 +51,8 @@ pub struct RelayServerConfig {
     /// 对外 HTTPS 源站；缺省仅适用于回环测试。
     pub public_url: Option<String>,
     pub authorization_check_interval: Duration,
+    pub dev_ssh_ping_interval: Duration,
+    pub dev_ssh_idle_timeout: Duration,
 }
 
 impl RelayServerConfig {
@@ -57,6 +61,11 @@ impl RelayServerConfig {
             || self.authorization_check_interval > Duration::from_secs(60)
         {
             anyhow::bail!("authorization check interval must be in (0, 60s]");
+        }
+        if self.dev_ssh_ping_interval.is_zero()
+            || self.dev_ssh_idle_timeout <= self.dev_ssh_ping_interval
+        {
+            anyhow::bail!("dev-ssh idle timeout must be greater than a positive ping interval");
         }
         if let Some(public_url) = &self.public_url {
             let parsed = Url::parse(public_url).context("invalid relay public URL")?;

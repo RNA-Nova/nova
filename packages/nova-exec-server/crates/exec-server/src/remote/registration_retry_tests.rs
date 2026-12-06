@@ -228,6 +228,8 @@ async fn nova_registry_conflict_reaches_the_real_client_error_classifier() -> an
             database_path: directory.path().join("unused.sqlite3"),
             public_url: None,
             authorization_check_interval: Duration::from_millis(50),
+            dev_ssh_ping_interval: Duration::from_secs(15),
+            dev_ssh_idle_timeout: Duration::from_secs(45),
         },
         registry.clone(),
         RendezvousRouter::default(),
