@@ -1,0 +1,67 @@
+#!/usr/bin/env dotslash
+
+{
+  "name": "fd",
+  "platforms": {
+    "macos-aarch64": {
+      "size": 1328933,
+      "hash": "sha256",
+      "digest": "623dc0afc81b92e4d4606b380d7bc91916ba7b97814263e554d50923a39e480a",
+      "format": "tar.gz",
+      "path": "fd-v10.4.2-aarch64-apple-darwin/fd",
+      "providers": [
+        {
+          "url": "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd-v10.4.2-aarch64-apple-darwin.tar.gz"
+        }
+      ]
+    },
+    "linux-aarch64": {
+      "size": 1559490,
+      "hash": "sha256",
+      "digest": "6c51f7c5446b3338b1e401ff15dc194c590bb2fa64fd43ff3278300f073adec5",
+      "format": "tar.gz",
+      "path": "fd-v10.4.2-aarch64-unknown-linux-gnu/fd",
+      "providers": [
+        {
+          "url": "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd-v10.4.2-aarch64-unknown-linux-gnu.tar.gz"
+        }
+      ]
+    },
+    "linux-x86_64": {
+      "size": 1754511,
+      "hash": "sha256",
+      "digest": "e3257d48e29a6be965187dbd24ce9af564e0fe67b3e73c9bdcd180f4ec11bdde",
+      "format": "tar.gz",
+      "path": "fd-v10.4.2-x86_64-unknown-linux-musl/fd",
+      "providers": [
+        {
+          "url": "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd-v10.4.2-x86_64-unknown-linux-musl.tar.gz"
+        }
+      ]
+    },
+    "windows-x86_64": {
+      "size": 1525898,
+      "hash": "sha256",
+      "digest": "b2816e506390a89941c63c9187d58a3cc10e9a55f2ef0685f9ea0eccaf7c98c8",
+      "format": "zip",
+      "path": "fd-v10.4.2-x86_64-pc-windows-msvc/fd.exe",
+      "providers": [
+        {
+          "url": "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd-v10.4.2-x86_64-pc-windows-msvc.zip"
+        }
+      ]
+    },
+    "windows-aarch64": {
+      "size": 1370473,
+      "hash": "sha256",
+      "digest": "4f9110c2d5b33a7f760bfa5510f4c113d828109f7277d421b1053a9943c0fc92",
+      "format": "zip",
+      "path": "fd-v10.4.2-aarch64-pc-windows-msvc/fd.exe",
+      "providers": [
+        {
+          "url": "https://github.com/sharkdp/fd/releases/download/v10.4.2/fd-v10.4.2-aarch64-pc-windows-msvc.zip"
+        }
+      ]
+    }
+  }
+}

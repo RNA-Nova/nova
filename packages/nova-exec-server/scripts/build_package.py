@@ -9,9 +9,10 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from scripts.binary_dependencies import resolve_binary
+from scripts.dotslash import fetch_dotslash_executable
 from scripts.package_layout import (
     PackageInputs,
+    TargetSpec,
     build_package_dir,
     create_archive,
     default_target,
@@ -21,7 +22,7 @@ from scripts.package_layout import (
 )
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
-REGISTRY_PATH = Path(__file__).with_name("binary_registry.json")
+DOTSLASH_DIR = Path(__file__).with_name("dotslash")
 
 
 def main() -> None:
@@ -72,25 +73,11 @@ def main() -> None:
             WORKSPACE_ROOT / "target" / spec.target / "release" / spec.binary_name(stem)
         )
 
-    cache_dir = WORKSPACE_ROOT / "target" / "binary-cache"
+    cache_dir = WORKSPACE_ROOT / "target" / "dotslash-cache"
     inputs = PackageInputs(
         entrypoint_bin=args.entrypoint_bin or cargo_binary("nova-exec-server"),
-        rg_bin=resolve_binary(
-            "rg",
-            spec,
-            version=_registry_version("rg"),
-            registry_path=REGISTRY_PATH,
-            cache_dir=cache_dir,
-            override=args.rg_bin,
-        ),
-        fd_bin=resolve_binary(
-            "fd",
-            spec,
-            version=_registry_version("fd"),
-            registry_path=REGISTRY_PATH,
-            cache_dir=cache_dir,
-            override=args.fd_bin,
-        ),
+        rg_bin=resolve_packaged_binary("rg", spec, args.rg_bin, cache_dir),
+        fd_bin=resolve_packaged_binary("fd", spec, args.fd_bin, cache_dir),
         bwrap_bin=(
             (args.bwrap_bin or cargo_binary("nova-linux-sandbox"))
             if spec.is_linux
@@ -123,6 +110,26 @@ def main() -> None:
         print(f"sha256: {sha256_file(archive_path)}")
 
 
+def resolve_packaged_binary(
+    name: str,
+    spec: TargetSpec,
+    override: Path | None,
+    cache_dir: Path,
+) -> Path:
+    if override is not None:
+        return override.resolve()
+    binary = fetch_dotslash_executable(
+        spec,
+        manifest_path=DOTSLASH_DIR / name,
+        artifact_label=name,
+        cache_dir=cache_dir / f"{spec.target}-{name}",
+        dest_name=spec.binary_name(name),
+    )
+    if binary is None:
+        raise RuntimeError(f"{name} is required for target {spec.target}")
+    return binary
+
+
 def _read_cli_version() -> str:
     manifest = tomllib.loads(
         (WORKSPACE_ROOT / "crates" / "exec-server-cli" / "Cargo.toml").read_text(
@@ -130,12 +137,6 @@ def _read_cli_version() -> str:
         )
     )
     return manifest["package"]["version"]
-
-
-def _registry_version(name: str) -> str:
-    import json
-
-    return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))[name]["version"]
 
 
 def _git_commit() -> str:

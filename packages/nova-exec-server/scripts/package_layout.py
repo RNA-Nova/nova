@@ -25,6 +25,7 @@ class TargetSpec:
     target: str
     is_windows: bool
     is_linux: bool
+    dotslash_platform: str
 
     @property
     def exe_suffix(self) -> str:
@@ -45,13 +46,27 @@ class PackageInputs:
 
 
 TARGET_SPECS = {
-    "aarch64-apple-darwin": TargetSpec("aarch64-apple-darwin", False, False),
-    "x86_64-apple-darwin": TargetSpec("x86_64-apple-darwin", False, False),
-    "aarch64-unknown-linux-gnu": TargetSpec("aarch64-unknown-linux-gnu", False, True),
-    "x86_64-unknown-linux-gnu": TargetSpec("x86_64-unknown-linux-gnu", False, True),
-    "x86_64-unknown-linux-musl": TargetSpec("x86_64-unknown-linux-musl", False, True),
-    "aarch64-pc-windows-msvc": TargetSpec("aarch64-pc-windows-msvc", True, False),
-    "x86_64-pc-windows-msvc": TargetSpec("x86_64-pc-windows-msvc", True, False),
+    "aarch64-apple-darwin": TargetSpec(
+        "aarch64-apple-darwin", False, False, "macos-aarch64"
+    ),
+    "x86_64-apple-darwin": TargetSpec(
+        "x86_64-apple-darwin", False, False, "macos-x86_64"
+    ),
+    "aarch64-unknown-linux-gnu": TargetSpec(
+        "aarch64-unknown-linux-gnu", False, True, "linux-aarch64"
+    ),
+    "x86_64-unknown-linux-gnu": TargetSpec(
+        "x86_64-unknown-linux-gnu", False, True, "linux-x86_64"
+    ),
+    "x86_64-unknown-linux-musl": TargetSpec(
+        "x86_64-unknown-linux-musl", False, True, "linux-x86_64"
+    ),
+    "aarch64-pc-windows-msvc": TargetSpec(
+        "aarch64-pc-windows-msvc", True, False, "windows-aarch64"
+    ),
+    "x86_64-pc-windows-msvc": TargetSpec(
+        "x86_64-pc-windows-msvc", True, False, "windows-x86_64"
+    ),
 }
 
 _HOST_TARGETS = {
