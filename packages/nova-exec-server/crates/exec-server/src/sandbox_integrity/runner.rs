@@ -1,28 +1,35 @@
 //! Prepare the policy and dependency facts, then run checks per dependency.
-//! Results never affect execution. See the module docs in `mod.rs` for scope and
-//! accepted approximations.
-//! （对位 codex c2eb1f42a0 `sandbox_integrity/runner.rs`）
+//! Runtime checks are paused; retain the implementation for isolated tests.
+//! Results never affect execution. See AGENTS.md for scope and accepted approximations.
 
 use super::backend;
 use super::dependencies::DependencyTarget;
+use super::dependencies::IntegrityCommand;
 use super::telemetry::IntegrityMetrics;
 use nova_exec_server_otel::MetricsClient;
 use nova_exec_server_protocol_core::sandbox::SandboxOverride;
 use nova_exec_server_sandboxing::FileContentsChecker;
-use nova_exec_server_sandboxing::SandboxExecRequest;
+use nova_exec_server_sandboxing::SandboxIntegrityRequest;
 use std::io;
 use std::time::Duration;
 use std::time::Instant;
 
+// Pause all observations to avoid duplicating enforcement's policy preparation.
+const INTEGRITY_CHECKS_ENABLED: bool = false;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 5);
 
 /// Observe executor-local containment dependencies without affecting the launch.
 /// Used by both exec-server and the legacy local execution path.
-pub async fn run_integrity_checks(request: &SandboxExecRequest) {
-    run_checks_with_metrics(request, nova_exec_server_otel::global().as_ref()).await;
+pub async fn run_integrity_checks(request: SandboxIntegrityRequest<'_>) {
+    if INTEGRITY_CHECKS_ENABLED {
+        run_checks_with_metrics(request, nova_exec_server_otel::global().as_ref()).await;
+    }
 }
 
-async fn run_checks_with_metrics(request: &SandboxExecRequest, metrics: Option<&MetricsClient>) {
+async fn run_checks_with_metrics(
+    request: SandboxIntegrityRequest<'_>,
+    metrics: Option<&MetricsClient>,
+) {
     if request.sandbox != backend::SANDBOX_TYPE
         || request.sandbox_override == SandboxOverride::EscalatedSandboxWithRestrictions
     {
@@ -34,7 +41,7 @@ async fn run_checks_with_metrics(request: &SandboxExecRequest, metrics: Option<&
     }
     let telemetry = IntegrityMetrics::new(metrics, backend::NAME, &policy);
     let _timer = telemetry.start_timer();
-    let request = request.clone();
+    let request = IntegrityCommand::from(request);
     let started_at = Instant::now();
     let work = tokio::task::spawn_blocking(move || {
         let mut dependencies = Vec::new();
@@ -65,7 +72,6 @@ async fn run_checks_with_metrics(request: &SandboxExecRequest, metrics: Option<&
         (preparation_duration, prepared.is_ok(), checks)
     });
     // Timing out stops waiting; running blocking work is intentionally not cancelled.
-    // （对位上游纪律：超时即停等，不取消阻塞工件；迟到的结果直接丢弃）
     let result = match tokio::time::timeout(CHECK_TIMEOUT, work).await {
         Ok(result) => result.map_err(io::Error::other),
         Err(error) => Err(io::Error::new(io::ErrorKind::TimedOut, error)),

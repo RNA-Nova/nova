@@ -121,8 +121,8 @@ jobs:
           cp "${CARGO_TARGET_DIR:-$PWD/target}/debug/nova-command-runner.exe" "${CARGO_TARGET_DIR:-$PWD/target}/debug/deps/"
           cp "${CARGO_TARGET_DIR:-$PWD/target}/debug/nova-windows-sandbox-setup.exe" "${CARGO_TARGET_DIR:-$PWD/target}/debug/deps/"
 
-      # nextest 天然全量重跑（失败不中断后续用例），无需 --no-fail-fast；
-      # doc-tests 不在 nextest 覆盖范围（与 codex 一致）。
+      # nextest 默认会在失败测试二进制后取消余下用例；显式 --no-fail-fast
+      # （与 codex 一致）保证一次跑完并汇总全部失败。doc-tests 不在覆盖范围。
       # 两个排除项均为"上游测试与其自身新代码在新环境不兼容"（移植代码与上游
       # 逐字一致、生产场景不触发，待上游回应后恢复）：
       # 1. root_metadata：测试自造 `--unshare-user --uid 0 --tmpfs /` 命名空间
@@ -147,6 +147,7 @@ jobs:
           NEXTEST_STATUS_LEVEL: leak
         run: >-
           cargo nextest run --workspace
+          --no-fail-fast
           -E 'not (test(root_metadata_symlinks_cannot_reopen_approved_denials) | test(legacy_capture_cancellation_terminates_descendants_without_timeout))'
 
       - name: cargo nextest run（Windows）
@@ -158,6 +159,7 @@ jobs:
           NEXTEST_STATUS_LEVEL: leak
         run: >-
           cargo nextest run --workspace
+          --no-fail-fast
           -E 'not (test(root_metadata_symlinks_cannot_reopen_approved_denials) | test(legacy_capture_cancellation_terminates_descendants_without_timeout))'
 
       - name: 上传 JUnit 报告
@@ -191,6 +193,24 @@ jobs:
         run: |
           python -m pip install -e ../nova_protocol -e ../nova_async -e ../nova_exec_protocol -e ../nova_exec_policy -e . pytest pytest-asyncio
           python -m pytest tests -q -m "not integration"
+
+  # Exec 安装布局、归档、安装器自包含与签名编排（全部临时文件/外部工具记录器）
+  exec-package-py:
+    name: exec-package-py / ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: 安装 Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+
+      - name: 运行打包 smoke tests
+        working-directory: packages/nova-exec-server
+        run: |
+          python -m pip install pytest
+          python -m pytest scripts/tests -q
 
   # nova_catalog 与 nova_ai 默认密封测试、生成物门禁
   ai-catalog-py:

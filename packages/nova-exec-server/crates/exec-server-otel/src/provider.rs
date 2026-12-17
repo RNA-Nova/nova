@@ -1,6 +1,7 @@
 use crate::config::OtelExporter;
 use crate::config::OtelHttpProtocol;
 use crate::config::OtelSettings;
+use crate::headers_helper::HeadersHelper;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;
 use crate::targets::is_log_export_target;
@@ -12,6 +13,7 @@ use opentelemetry::global;
 use opentelemetry::trace::Span as _;
 use opentelemetry::trace::SpanBuilder;
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::LogExporter;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT;
@@ -41,6 +43,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -63,6 +66,7 @@ pub struct OtelProvider {
     pub tracer_provider: Option<SdkTracerProvider>,
     pub tracer: Option<Tracer>,
     pub metrics: Option<MetricsClient>,
+    headers_helper: Option<Arc<HeadersHelper>>,
     shutdown_started: AtomicBool,
     shutdown_worker: Option<mpsc::SyncSender<ShutdownWorker>>,
 }
@@ -105,6 +109,9 @@ impl OtelProvider {
         }
         if let Some(logger) = &self.logger {
             let _ = logger.shutdown();
+        }
+        if let Some(helper) = &self.headers_helper {
+            helper.shutdown();
         }
     }
 
@@ -201,6 +208,9 @@ impl OtelProvider {
             // settings do not install an active provider.
             crate::trace_context::set_tracestate_entries(BTreeMap::new())?;
             crate::metrics::buffered::GLOBAL.disable();
+            // 对位上游同路径：禁用全局 exporter 时也要把残留的全局 tracer
+            // provider 换成 Noop，否则旧 SDK provider 继续记录新 span。
+            install_global_tracer_provider(/*tracer_provider*/ None);
             debug!("No OTEL exporter enabled in settings.");
             return Ok(None);
         }
@@ -214,6 +224,33 @@ impl OtelProvider {
         }
         crate::trace_context::validate_tracestate_entries(&settings.tracestate)?;
 
+        let (helper_for_logs, helper_for_traces, helper_for_metrics) = settings
+            .headers_helper
+            .as_ref()
+            .map(|helper| {
+                (
+                    helper.apply_to_logs
+                        && matches!(settings.exporter, OtelExporter::OtlpHttp { .. }),
+                    helper.apply_to_traces
+                        && matches!(settings.trace_exporter, OtelExporter::OtlpHttp { .. }),
+                    helper.apply_to_metrics
+                        && matches!(settings.metrics_exporter, OtelExporter::OtlpHttp { .. }),
+                )
+            })
+            .unwrap_or_default();
+        let headers_helper = settings
+            .headers_helper
+            .as_ref()
+            .filter(|_| helper_for_logs || helper_for_traces || helper_for_metrics)
+            .map(|config| {
+                HeadersHelper::start(
+                    config,
+                    &settings.executor_home,
+                    settings.http_client_factory.network_policy().clone(),
+                )
+            })
+            .transpose()?;
+
         let metrics = if matches!(metric_exporter, OtelExporter::None) {
             None
         } else {
@@ -224,6 +261,9 @@ impl OtelProvider {
                 settings.metrics_exporter.clone(),
             )
             .with_http_client_factory(settings.http_client_factory.clone());
+            if helper_for_metrics {
+                config.headers_helper = headers_helper.clone();
+            }
             if settings.runtime_metrics {
                 config = config.with_runtime_reader();
             }
@@ -238,6 +278,7 @@ impl OtelProvider {
                     &log_resource,
                     &settings.exporter,
                     &settings.http_client_factory,
+                    headers_helper.clone().filter(|_| helper_for_logs),
                 )
             })
             .transpose()?;
@@ -249,6 +290,7 @@ impl OtelProvider {
                     &settings.trace_exporter,
                     settings.span_attributes.clone(),
                     &settings.http_client_factory,
+                    headers_helper.clone().filter(|_| helper_for_traces),
                 )
             })
             .transpose()?;
@@ -262,16 +304,14 @@ impl OtelProvider {
             tracer_provider,
             tracer,
             metrics,
+            headers_helper,
             shutdown_started: AtomicBool::default(),
             shutdown_worker: None,
         };
         provider.prepare_shutdown_worker()?;
 
         crate::trace_context::set_tracestate_entries(settings.tracestate.clone())?;
-        if let Some(tracer_provider) = provider.tracer_provider.clone() {
-            global::set_tracer_provider(tracer_provider);
-            global::set_text_map_propagator(TraceContextPropagator::new());
-        }
+        install_global_tracer_provider(provider.tracer_provider.clone());
         if let Some(metrics) = provider.metrics.as_mut() {
             *metrics = crate::metrics::install_global(metrics.clone());
         } else {
@@ -342,6 +382,19 @@ impl OtelProvider {
 
     pub fn metrics(&self) -> Option<&MetricsClient> {
         self.metrics.as_ref()
+    }
+}
+
+/// 对位 codex 0.172 otel/src/provider.rs install_global_tracer_provider：
+/// trace 未启用时也要把全局 tracer provider 换成 Noop——否则上一轮安装
+/// 的 SDK provider 会残留，禁用后新 span 仍记录（上游
+/// disabled_trace_settings_replace_global_tracer_with_noop 覆盖此回归）。
+fn install_global_tracer_provider(tracer_provider: Option<SdkTracerProvider>) {
+    if let Some(tracer_provider) = tracer_provider {
+        global::set_tracer_provider(tracer_provider);
+        global::set_text_map_propagator(TraceContextPropagator::new());
+    } else {
+        global::set_tracer_provider(NoopTracerProvider::new());
     }
 }
 
@@ -437,7 +490,10 @@ fn build_logger(
     resource: &Resource,
     exporter: &OtelExporter,
     factory: &nova_exec_server_http_client::HttpClientFactory,
+    headers_helper: Option<Arc<HeadersHelper>>,
 ) -> Result<SdkLoggerProvider, Box<dyn Error>> {
+    let headers_helper =
+        headers_helper.filter(|_| matches!(exporter, OtelExporter::OtlpHttp { .. }));
     let mut builder = SdkLoggerProvider::builder().with_resource(resource.clone());
 
     match crate::config::resolve_exporter(exporter) {
@@ -491,11 +547,12 @@ fn build_logger(
                 .with_protocol(protocol)
                 .with_headers(headers);
 
-            if factory.network_policy().is_managed() {
+            if headers_helper.is_some() || factory.network_policy().is_managed() {
                 let client = crate::otlp::build_async_http_client(
                     factory,
                     tls.as_ref(),
                     OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+                    headers_helper,
                 )?;
                 exporter_builder = exporter_builder.with_http_client(client);
             } else if let Some(tls) = tls.as_ref() {
@@ -520,7 +577,10 @@ fn build_tracer_provider(
     exporter: &OtelExporter,
     span_attributes: BTreeMap<String, String>,
     factory: &nova_exec_server_http_client::HttpClientFactory,
+    headers_helper: Option<Arc<HeadersHelper>>,
 ) -> Result<SdkTracerProvider, Box<dyn Error>> {
+    let headers_helper =
+        headers_helper.filter(|_| matches!(exporter, OtelExporter::OtlpHttp { .. }));
     let span_exporter = match crate::config::resolve_exporter(exporter) {
         OtelExporter::None => return Ok(tracer_provider_builder(resource, span_attributes).build()),
         OtelExporter::OtlpGrpc {
@@ -572,6 +632,7 @@ fn build_tracer_provider(
                     factory,
                     tls.as_ref(),
                     OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    headers_helper,
                 )?;
                 exporter_builder = exporter_builder.with_http_client(client);
 
@@ -600,11 +661,12 @@ fn build_tracer_provider(
                 .with_protocol(protocol)
                 .with_headers(headers);
 
-            if factory.network_policy().is_managed() {
+            if headers_helper.is_some() || factory.network_policy().is_managed() {
                 let client = crate::otlp::build_async_http_client(
                     factory,
                     tls.as_ref(),
                     OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    headers_helper,
                 )?;
                 exporter_builder = exporter_builder.with_http_client(client);
             } else if let Some(tls) = tls.as_ref() {
@@ -635,6 +697,7 @@ mod shutdown_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry::trace::Tracer as _;
     use opentelemetry_sdk::metrics::InMemoryMetricExporter;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -743,8 +806,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn disabled_trace_settings_replace_global_tracer_with_noop() -> Result<(), Box<dyn Error>> {
+        global::set_tracer_provider(SdkTracerProvider::builder().build());
+        let before = global::tracer("nova-otel-test").start("before-disable");
+        assert!(
+            before.is_recording(),
+            "the test provider should record before tracing is disabled"
+        );
+
+        let provider = OtelProvider::try_new(&test_otel_settings())?;
+        assert!(provider.is_none());
+
+        let after = global::tracer("nova-otel-test").start("after-disable");
+        assert!(
+            !after.is_recording(),
+            "new spans should not record after tracing is disabled"
+        );
+        Ok(())
+    }
+
     fn test_otel_settings() -> OtelSettings {
         OtelSettings {
+            headers_helper: None,
+            executor_home: PathBuf::from("."),
             environment: "test".to_string(),
             service_name: "nova-test".to_string(),
             service_version: "0.0.0".to_string(),

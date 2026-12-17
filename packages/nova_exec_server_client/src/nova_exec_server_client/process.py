@@ -123,7 +123,10 @@ def _merge_prepend_path_dirs(
         for directory in info.prepend_path_dirs
     ]
     separator = ";" if windows else ":"
-    path_key = next((key for key in env if key.lower() == "path"), "PATH")
+    path_key = next(
+        (key for key in env if key.lower() == "path"),
+        "Path" if windows else "PATH",
+    )
     current = env.get(path_key, "")
     entries = current.split(separator) if current else []
     prefix: list[str] = []
@@ -278,8 +281,8 @@ class ProcessManager:
         - enforce_managed_network/managed_network：托管网络强制与 loopback
           代理细节（fail-closed：无细节时服务端拒绝放行）
         - env_policy/shell_snapshot/arg0：环境策略、shell 快照、argv[0] 覆盖
-        - metadata：可选归因元数据（threadId/toolCallId，executor 遥测归因用，
-          非授权依据——v1.7 起；旧客户端省略、旧 executor 忽略）
+        - metadata：可选归因元数据（threadId 仅接受 UUID；toolCallId 为调用标识，
+          executor 遥测归因用，非授权依据——v1.7 起；旧客户端省略、旧 executor 忽略）
         - signal：取消词汇——start 等待（含恢复等待与回执等待）可被打断；
           signal 触发抛 AbortedError，后台线 RPC 不受影响（RPC 落定后按
           取消分支调度 terminate 清理——client 装配的门控路径语义）
@@ -316,6 +319,44 @@ class ProcessManager:
             network_proxy
         )
         return ProcessHandle(process_id=response.process_id, client=self)
+
+    async def prewarm_shell_snapshot(
+        self,
+        request: ShellSnapshotRequest,
+        cwd: str,
+        *,
+        env: dict[str, str] | None = None,
+        env_policy: ExecEnvPolicy | None = None,
+        sandbox: FileSystemSandboxContext | None = None,
+        signal: AbortSignal | None = None,
+    ) -> None:
+        """用现有 process/start 组合预热 shell 快照，不新增线上协议。
+
+        通过无害的 `<shell> -lc :` 触发常驻 executor 的按需捕获。后续命令须使用
+        相同的 request、cwd、envPolicy 和 sandbox，才能命中本次准备的缓存。
+        """
+        handle = await self.start(
+            [request.shell.path, "-lc", ":"],
+            cwd,
+            env=env,
+            env_policy=env_policy,
+            shell_snapshot=request,
+            sandbox=sandbox,
+            signal=signal,
+        )
+        try:
+            exit_code = await handle.wait(signal=signal)
+        except BaseException:
+            # 预热是内部操作；取消或读取失败时回收无害子进程，原始异常优先。
+            try:
+                await handle.terminate()
+            except Exception:
+                pass
+            raise
+        if exit_code != 0:
+            raise ProcessError(
+                f"shell snapshot prewarm exited with {exit_code}: {request.shell.path}"
+            )
 
     async def _with_transport_retry(self, send: Callable[[], Awaitable[Any]]) -> Any:
         """传输关闭重试臂（对位 Rust Session::read/write 的

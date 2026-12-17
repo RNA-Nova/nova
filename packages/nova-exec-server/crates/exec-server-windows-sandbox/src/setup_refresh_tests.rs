@@ -14,12 +14,12 @@ use super::run_setup_refresh_payload;
 
 const DETACHED_TEST: &str = "setup::refresh_tests::refresh_helper_has_no_console";
 const HELPER_TEST: &str = "setup::refresh_tests::refresh_console_probe";
-const HOME_ENV: &str = "NOVA_EXEC_SERVER_TEST_REFRESH_CONSOLE_HOME";
+const HOME_ENV: &str = "NOVA_TEST_REFRESH_CONSOLE_HOME";
 
 #[test]
 fn refresh_helper_has_no_console() -> Result<()> {
     if let Some(home) = std::env::var_os(HOME_ENV).map(PathBuf::from) {
-        assert_eq!(unsafe { GetConsoleWindow() }, 0);
+        assert!(unsafe { GetConsoleWindow() }.is_null());
         run_setup_refresh_payload(HELPER_TEST, &home)?;
         assert_eq!(fs::read(home.join("probe"))?, b"no console");
         return Ok(());
@@ -29,8 +29,6 @@ fn refresh_helper_has_no_console() -> Result<()> {
     // exercises the production refresh launch without provisioning sandbox users.
     let temporary = tempfile::tempdir()?;
     let executable = std::env::current_exe()?;
-    // 对位 codex 39f4277087：经 copy_executable 拷贝（不与兄弟 spawn 共享
-    // 可写描述符）
     let detached = temporary.path().join("detached.exe");
     nova_exec_server_utils_cargo_bin::copy_executable(&executable, &detached)?;
     nova_exec_server_utils_cargo_bin::copy_executable(
@@ -60,7 +58,7 @@ fn refresh_console_probe() -> Result<()> {
         return Ok(());
     }
     let home = PathBuf::from(std::env::var_os(HOME_ENV).expect("detached probe home"));
-    assert_eq!(unsafe { GetConsoleWindow() }, 0);
+    assert!(unsafe { GetConsoleWindow() }.is_null());
     fs::write(home.join("probe"), b"no console")?;
     Ok(())
 }

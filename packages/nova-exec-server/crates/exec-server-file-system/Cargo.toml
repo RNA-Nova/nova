@@ -13,6 +13,10 @@ nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-p
 nova-exec-server-utils-path-uri = { path = "../exec-server-utils-path-uri"  }
 futures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [lib]
 doctest = false

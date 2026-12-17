@@ -39,9 +39,9 @@ fn only_exact_opt_in_requests_registered_core() {
 fn runner_receipt_distinguishes_incomplete_setup_from_owner_and_removal() {
     let owner = "S-1-5-21-100";
     let home = Path::new(r"C:\Users\owner\.nova");
-    let package = "OpenAI.Codex_current";
+    let package = "OpenAI.Nova_current";
     let runtime = RuntimeRegistration {
-        package_family: "OpenAI.Codex_family".to_owned(),
+        package_family: "OpenAI.Nova_family".to_owned(),
         accounts: Vec::new(),
         metadata_roots: Vec::new(),
         ready_package: None,
@@ -100,7 +100,7 @@ fn runner_receipt_distinguishes_incomplete_setup_from_owner_and_removal() {
     runtime.ready_package = Some(package.to_owned());
     assert!(authorize_runner_receipt(&record, owner, home, package).is_ok());
     assert_eq!(
-        authorize_runner_receipt(&record, owner, home, "OpenAI.Codex_updated")
+        authorize_runner_receipt(&record, owner, home, "OpenAI.Nova_updated")
             .unwrap_err()
             .to_string(),
         incomplete

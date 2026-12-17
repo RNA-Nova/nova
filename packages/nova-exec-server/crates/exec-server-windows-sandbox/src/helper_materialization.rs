@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn copy_runner_into_shared_bin_dir() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let source_dir = tmp.path().join("sibling-source");
         fs::create_dir_all(&source_dir).expect("create source dir");
         let runner_source = source_dir.join("nova-command-runner.exe");
@@ -305,9 +305,9 @@ mod tests {
         let release_dir = tmp.path().join("release");
         let resources_dir = release_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&resources_dir).expect("create resources dir");
-        let exe = release_dir.join("app.exe");
+        let exe = release_dir.join("nova.exe");
         let helper = resources_dir.join("nova-command-runner.exe");
-        fs::write(&exe, b"app").expect("write exe");
+        fs::write(&exe, b"nova").expect("write exe");
         fs::write(&helper, b"runner").expect("write helper");
 
         let resolved =
@@ -325,9 +325,9 @@ mod tests {
         let resources_dir = package_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&bin_dir).expect("create bin dir");
         fs::create_dir_all(&resources_dir).expect("create resources dir");
-        let exe = bin_dir.join("app.exe");
+        let exe = bin_dir.join("nova.exe");
         let helper = resources_dir.join("nova-command-runner.exe");
-        fs::write(&exe, b"app").expect("write exe");
+        fs::write(&exe, b"nova").expect("write exe");
         fs::write(&helper, b"runner").expect("write helper");
 
         let resolved =
@@ -347,7 +347,7 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("create bin dir");
         fs::create_dir_all(&resources_dir).expect("create resources dir");
         fs::create_dir_all(&install_dir).expect("create install dir");
-        fs::write(bin_dir.join("app.exe"), b"app").expect("write exe");
+        fs::write(bin_dir.join("nova.exe"), b"nova").expect("write exe");
         let helper = resources_dir.join("nova-windows-sandbox-setup.exe");
         fs::write(&helper, b"setup").expect("write helper");
 
@@ -362,7 +362,7 @@ mod tests {
 
         assert_eq!(
             bundled_executable_path_for_exe(
-                &junction.join("app.exe"),
+                &junction.join("nova.exe"),
                 /*file_name*/ "nova-windows-sandbox-setup.exe"
             ),
             Some(dunce::canonicalize(&helper).expect("canonical helper"))
@@ -378,10 +378,10 @@ mod tests {
         let bin_resources_dir = bin_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&package_resources_dir).expect("create package resources dir");
         fs::create_dir_all(&bin_resources_dir).expect("create bin resources dir");
-        let exe = bin_dir.join("app.exe");
+        let exe = bin_dir.join("nova.exe");
         let package_helper = package_resources_dir.join("nova-command-runner.exe");
         let bin_helper = bin_resources_dir.join("nova-command-runner.exe");
-        fs::write(&exe, b"app").expect("write exe");
+        fs::write(&exe, b"nova").expect("write exe");
         fs::write(&package_helper, b"package runner").expect("write package helper");
         fs::write(&bin_helper, b"bin runner").expect("write bin helper");
 
@@ -398,10 +398,10 @@ mod tests {
         let release_dir = tmp.path().join("release");
         let resources_dir = release_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&resources_dir).expect("create resources dir");
-        let exe = release_dir.join("app.exe");
+        let exe = release_dir.join("nova.exe");
         let sibling_helper = release_dir.join("nova-command-runner.exe");
         let resource_helper = resources_dir.join("nova-command-runner.exe");
-        fs::write(&exe, b"app").expect("write exe");
+        fs::write(&exe, b"nova").expect("write exe");
         fs::write(&sibling_helper, b"sibling runner").expect("write sibling helper");
         fs::write(&resource_helper, b"resource runner").expect("write resource helper");
 

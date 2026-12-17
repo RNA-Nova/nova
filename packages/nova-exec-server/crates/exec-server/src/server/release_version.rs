@@ -3,12 +3,19 @@
 //! 在本函数结果上叠加，见该文件）。
 
 use crate::protocol::EnvironmentInfo;
+use crate::server::build_identity::INSTALL_CONTEXT;
 
-/// 版本取自本 crate 编译期版本号，进程生命周期内恒定（对位 codex 的
-/// 启动时缓存语义；`env!` 即编译期常量）。
+/// 对位上游 build-info：版本取自安装布局 manifest（启动时缓存），
+/// 开发构建（无 manifest）回退 "0.0.0"——与上游 source build 语义一致。
 pub(super) fn local_environment_info() -> EnvironmentInfo {
+    let executor_version = INSTALL_CONTEXT
+        .as_ref()
+        .ok()
+        .and_then(|context| context.package_version())
+        .unwrap_or("0.0.0")
+        .to_string();
     EnvironmentInfo {
-        executor_version: env!("CARGO_PKG_VERSION").to_string(),
+        executor_version,
         ..EnvironmentInfo::local()
     }
 }
@@ -18,13 +25,14 @@ mod tests {
     use super::local_environment_info;
 
     #[test]
-    fn local_environment_info_reports_crate_release_version() {
+    fn local_environment_info_reports_package_release_version() {
         let info = local_environment_info();
 
-        assert_eq!(info.executor_version, env!("CARGO_PKG_VERSION"));
+        // 开发构建（无安装布局 manifest）回退 "0.0.0"（对位上游 source build）。
+        assert_eq!(info.executor_version, "0.0.0");
         assert_eq!(
             serde_json::to_value(&info).expect("environment info should serialize")["executorVersion"],
-            serde_json::json!(env!("CARGO_PKG_VERSION"))
+            serde_json::json!("0.0.0")
         );
     }
 }

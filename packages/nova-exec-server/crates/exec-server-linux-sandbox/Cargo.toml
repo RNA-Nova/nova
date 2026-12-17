@@ -15,22 +15,39 @@ doctest = false
 name = "nova-linux-sandbox"
 path = "src/main.rs"
 
-# 实现为 Linux-only（bubblewrap + landlock + seccomp），依赖全部按 target
+# 实现为 Linux-only（bubblewrap + landlock + seccomp + managed TCP），依赖全部按 target
 # 门控；其他平台只编译 stub `run_main`。
 [target.'cfg(target_os = "linux")'.dependencies]
+async-lock = "3"
 clap = { workspace = true, features = ["derive"] }
-globset = { workspace = true }
+etherparse = { version = "=0.21.0", default-features = false }
+hickory-proto = "=0.26.3"
+ignore = "0.4.30"
+indexmap = { workspace = true }
 landlock = { workspace = true }
 libc = { workspace = true }
+nova-exec-server-install-context = { path = "../exec-server-install-context" }
 nova-exec-server-network-proxy = { path = "../exec-server-network-proxy" }
+nova-exec-server-process-hardening = { path = "../exec-server-process-hardening" }
 nova-exec-server-protocol-core = { path = "../exec-server-protocol-core" }
 nova-exec-server-sandboxing = { path = "../exec-server-sandboxing" }
+nova-exec-server-uds = { path = "../exec-server-uds" }
 nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path" }
-rustix = { workspace = true, features = ["fs"] }
+rand = { workspace = true }
+rustix = { workspace = true, features = ["process", "thread"] }
 seccompiler = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "std",
+    "phy-tuntap_interface",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+] }
+socks5-protocol = { version = "=0.3.5", features = ["sync"] }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -39,6 +56,14 @@ tempfile = { workspace = true }
 test-case = "3.3.1"
 # landlock/managed-proxy 集成套件的测试驱动依赖（移植自 codex 套件）
 nova-exec-server-utils-path-uri = { path = "../exec-server-utils-path-uri" }
-# bwrap_path 套件的可执行 fixture 与二进制定位辅助（对位 codex 7aa8f51049）
+# bwrap_path 套件的可执行 fixture 与二进制定位辅助
 nova-exec-server-utils-cargo-bin = { path = "../exec-server-utils-cargo-bin" }
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = [
+    "io-std",
+    "macros",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }

@@ -1,6 +1,6 @@
 //! nova-exec-server CLI 端到端测试（对位 codex 39f4277087
 //! `cli/tests/exec_server.rs` 中适配我方 CLI 面的用例组——锚点的
-//! remote/forward/strict-config 等面 nova CLI 未收，不随迁）。
+//! remote/forward 已随 0.172 对齐（global 共享选项）；strict-config 属裁点，不随迁）。
 //! 驱动真实编译产物 `nova-exec-server` 二进制（cargo_bin 定位）。
 
 use std::io::BufRead as _;
@@ -141,7 +141,7 @@ fn local_exec_server_exits_successfully_on_sigterm() -> Result<()> {
 
 /// WS 托管父死子随（对位 codex
 /// remote_exec_server_gracefully_stops_when_parent_stdin_closes 的本地形态——
-/// 锚点的 remote 注册面 nova CLI 未收）：--exit-on-stdin-close 下父侧关闭
+/// remote 注册面已对齐）：--exit-on-stdin-close 下父侧关闭
 /// stdin 管道，服务必须优雅退出（exit 0）。
 #[test]
 fn local_exec_server_gracefully_stops_when_parent_stdin_closes() -> Result<()> {

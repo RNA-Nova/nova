@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use crate::bazel_bwrap;
 use crate::exec_util::argv_to_cstrings;
 use crate::exec_util::make_files_inheritable;
+use nova_exec_server_install_context::InstallContext;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use sha2::Digest as _;
 use sha2::Sha256;
@@ -27,32 +28,38 @@ pub(crate) struct BundledBwrapLauncher {
 
 pub(crate) fn launcher() -> Option<BundledBwrapLauncher> {
     let current_exe = std::env::current_exe().ok()?;
-    // 与 codex 的差异：nova 未 fork codex-install-context（npm/standalone 安装
-    // 布局探测），这里只保留"可执行文件相邻资源目录"的 legacy 查找路径。
-    // 对位 codex d9960e12bb：bazel 候选与查找路径改经 find_program 共享，
-    // cwd/env 显式化（本进程语境即 Path::new(".") + 进程环境）。
-    find_program(&current_exe, Path::new("."), |key| std::env::var_os(key))
-        .map(|program| BundledBwrapLauncher { program })
+    find_program(
+        InstallContext::current(),
+        &current_exe,
+        Path::new("."),
+        |key| std::env::var_os(key),
+    )
+    .map(|program| BundledBwrapLauncher { program })
 }
 
 /// Discover the bundled fallback for an explicit launcher and its environment.
-/// （对位 codex d9960e12bb `find_bundled_bwrap_for_exe`；InstallContext 未镜像，
-/// 只保留 legacy 候选路径——与 `launcher()` 的既有取舍一致）
 pub fn find_bundled_bwrap_for_exe(
     exe: &Path,
     command_cwd: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Option<AbsolutePathBuf> {
     let exe = std::fs::canonicalize(exe).ok()?;
-    find_program(&exe, command_cwd, env)
+    let context = InstallContext::from_exe(
+        /*is_macos*/ false,
+        Some(&exe),
+        /*method_override*/ None,
+    );
+    find_program(&context, &exe, command_cwd, env)
 }
 
 fn find_program(
+    context: &InstallContext,
     exe: &Path,
     cwd: &Path,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Option<AbsolutePathBuf> {
-    find_legacy_for_exe(exe, bazel_bwrap::candidate(cwd, env))
+    find_for_install_context(context)
+        .or_else(|| find_legacy_for_exe(exe, bazel_bwrap::candidate(cwd, env)))
 }
 
 impl BundledBwrapLauncher {
@@ -94,6 +101,12 @@ impl BundledBwrapLauncher {
     }
 }
 
+fn find_for_install_context(context: &InstallContext) -> Option<AbsolutePathBuf> {
+    context
+        .bundled_resource("bwrap")
+        .filter(|path| is_executable_file(path))
+}
+
 fn find_legacy_for_exe(exe: &Path, bazel_candidate: Option<PathBuf>) -> Option<AbsolutePathBuf> {
     legacy_candidates_for_exe(exe, bazel_candidate)
         .into_iter()
@@ -119,7 +132,6 @@ fn legacy_candidates_for_exe(exe: &Path, bazel_candidate: Option<PathBuf>) -> Ve
         candidates.push(package_target_dir.join("nova-resources").join("bwrap"));
     }
     candidates.push(exe_dir.join("bwrap"));
-    // 对位 codex d9960e12bb：bazel 候选由调用方按显式 cwd/env 算出后传入
     if let Some(path) = bazel_candidate {
         candidates.push(path);
     }
@@ -207,99 +219,5 @@ fn bytes_to_hex(bytes: &[u8; 32]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pretty_assertions::assert_eq;
-    use std::fs;
-    use tempfile::NamedTempFile;
-    use tempfile::tempdir;
-
-    #[test]
-    fn finds_legacy_standalone_bundled_bwrap_next_to_exe_resources() {
-        let temp_dir = tempdir().expect("temp dir");
-        let exe = temp_dir.path().join("nova-exec-server");
-        let expected_bwrap = temp_dir.path().join("nova-resources").join("bwrap");
-        write_executable(&exe);
-        write_executable(&expected_bwrap);
-
-        assert_eq!(
-            find_legacy_for_exe(&exe, /*bazel_candidate*/ None),
-            Some(AbsolutePathBuf::from_absolute_path(&expected_bwrap).expect("absolute"))
-        );
-    }
-
-    #[test]
-    fn finds_npm_bundled_bwrap_next_to_target_vendor_dir() {
-        let temp_dir = tempdir().expect("temp dir");
-        let target_dir = temp_dir.path().join("vendor/x86_64-unknown-linux-musl");
-        let exe = target_dir.join("nova-exec-server").join("nova-exec-server");
-        let expected_bwrap = target_dir.join("nova-resources").join("bwrap");
-        write_executable(&exe);
-        write_executable(&expected_bwrap);
-
-        assert_eq!(
-            find_legacy_for_exe(&exe, /*bazel_candidate*/ None),
-            Some(AbsolutePathBuf::from_absolute_path(&expected_bwrap).expect("absolute"))
-        );
-    }
-
-    #[test]
-    fn finds_adjacent_dev_bwrap() {
-        let temp_dir = tempdir().expect("temp dir");
-        let exe = temp_dir.path().join("nova-exec-server");
-        let expected_bwrap = temp_dir.path().join("bwrap");
-        write_executable(&exe);
-        write_executable(&expected_bwrap);
-
-        assert_eq!(
-            find_legacy_for_exe(&exe, /*bazel_candidate*/ None),
-            Some(AbsolutePathBuf::from_absolute_path(&expected_bwrap).expect("absolute"))
-        );
-    }
-
-    #[test]
-    fn digest_verification_skips_missing_expected_digest() {
-        let file = NamedTempFile::new().expect("temp file");
-        fs::write(file.path(), b"contents").expect("write file");
-
-        verify_digest(file.as_file(), /*expected*/ None, file.path())
-            .expect("missing digest should skip verification");
-    }
-
-    #[test]
-    fn digest_verification_accepts_matching_digest() {
-        let file = NamedTempFile::new().expect("temp file");
-        fs::write(file.path(), b"contents").expect("write file");
-        let expected: [u8; 32] = Sha256::digest(b"contents").into();
-
-        verify_digest(file.as_file(), Some(expected), file.path())
-            .expect("matching digest should verify");
-    }
-
-    #[test]
-    fn digest_verification_rejects_mismatched_digest() {
-        let file = NamedTempFile::new().expect("temp file");
-        fs::write(file.path(), b"contents").expect("write file");
-
-        let err = verify_digest(file.as_file(), Some([0xab; 32]), file.path())
-            .expect_err("mismatched digest should fail");
-        assert!(err.contains("bundled bubblewrap digest mismatch"));
-    }
-
-    #[test]
-    fn parses_sha256_hex_digest() {
-        assert_eq!(parse_sha256_hex(&"ab".repeat(32)), Ok([0xab; 32]));
-        assert_eq!(parse_sha256_hex(&"00".repeat(32)), Ok(NULL_SHA256_DIGEST));
-        assert!(parse_sha256_hex("ab").is_err());
-        assert!(parse_sha256_hex(&format!("{}xx", "00".repeat(31))).is_err());
-    }
-
-    fn write_executable(path: &Path) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create parent dir");
-        }
-        fs::write(path, b"").expect("write executable");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("set executable permissions");
-    }
-}
+#[path = "bundled_bwrap_tests.rs"]
+mod tests;

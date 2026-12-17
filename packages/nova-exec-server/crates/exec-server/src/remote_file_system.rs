@@ -1,16 +1,30 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::TryFutureExt;
+use futures::stream::BoxStream;
+use nova_exec_server_file_system::FILE_WRITE_CHUNK_SIZE;
+use nova_exec_server_file_system::metadata_batch_fits;
+use nova_exec_server_protocol_core::models::ManagedFileSystemPermissions;
+use nova_exec_server_protocol_core::models::PermissionProfile;
+use nova_exec_server_protocol_core::permissions::FileSystemPath;
 use nova_exec_server_utils_path_uri::PathUri;
 use tokio::io;
-use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 use tracing::trace;
+use uuid::Uuid;
 
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
+use crate::ExecServerClient;
 use crate::ExecServerError;
 use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
@@ -27,17 +41,21 @@ use crate::WalkOutcome;
 use crate::WriteFileOptions;
 use crate::client::LazyRemoteExecServerClient;
 use crate::protocol::FsCanonicalizeParams;
+use crate::protocol::FsCloseParams;
 use crate::protocol::FsCopyParams;
 use crate::protocol::FsCreateDirectoryParams;
+use crate::protocol::FsGetMetadataBatchParams;
 use crate::protocol::FsGetMetadataParams;
+use crate::protocol::FsOpenMode;
+use crate::protocol::FsOpenParams;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadFileParams;
 use crate::protocol::FsRemoveParams;
 use crate::protocol::FsWalkParams;
+use crate::protocol::FsWriteBlockParams;
 use crate::protocol::FsWriteFileParams;
 
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
-const METHOD_NOT_FOUND_ERROR_CODE: i64 = -32601;
 const NOT_FOUND_ERROR_CODE: i64 = -32004;
 
 #[path = "remote_file_stream.rs"]
@@ -45,10 +63,9 @@ mod file_stream;
 
 type InFlightMetadataRequest = OnceCell<Result<FileMetadata, Arc<io::Error>>>;
 
-/// 以 [`ExecServerClient`] 为后座的 [`ExecutorFileSystem`] 适配：fs/* 请求经
-/// JSON-RPC 到达执行端，fs/open + fs/readBlock 由客户端逐块拉取。
 pub struct RemoteFileSystem {
     client: LazyRemoteExecServerClient,
+    // Only the in-flight request map is locked; metadata I/O happens outside this lock.
     metadata_requests: Mutex<HashMap<PathUri, Arc<InFlightMetadataRequest>>>,
 }
 
@@ -61,6 +78,14 @@ impl RemoteFileSystem {
         }
     }
 
+    fn lock_metadata_requests(
+        &self,
+    ) -> MutexGuard<'_, HashMap<PathUri, Arc<InFlightMetadataRequest>>> {
+        self.metadata_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     async fn canonicalize(
         &self,
         path: &PathUri,
@@ -71,7 +96,7 @@ impl RemoteFileSystem {
         let response = client
             .fs_canonicalize(FsCanonicalizeParams {
                 path: path.clone(),
-                sandbox: sandbox.cloned(),
+                sandbox: read_sandbox(&client, path, sandbox).await?.cloned(),
             })
             .await
             .map_err(map_remote_error)?;
@@ -90,7 +115,7 @@ impl RemoteFileSystem {
             .fs_read_file(FsReadFileParams {
                 path: path.clone(),
                 follow_symlinks: (!options.follow_symlinks).then_some(false),
-                sandbox: sandbox.cloned(),
+                sandbox: read_sandbox(&client, path, sandbox).await?.cloned(),
             })
             .await
             .map_err(map_remote_error)?;
@@ -107,10 +132,10 @@ impl RemoteFileSystem {
         path: &PathUri,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<FileSystemReadStream> {
-        // 对位 codex：每次打开使用唯一 ID，由客户端经 readBlock 逐块拉取。
         trace!("remote fs read_file_stream");
         let client = self.client.get().await.map_err(map_remote_error)?;
-        file_stream::open(client.clone(), path.clone(), sandbox).await
+        let sandbox = read_sandbox(&client, path, sandbox).await?;
+        file_stream::open(client, path.clone(), sandbox).await
     }
 
     async fn write_file(
@@ -130,7 +155,7 @@ impl RemoteFileSystem {
                 sandbox: sandbox.cloned(),
             })
             .await;
-        self.metadata_requests.lock().await.clear();
+        self.lock_metadata_requests().clear();
         result.map_err(map_remote_error)?;
         Ok(())
     }
@@ -151,7 +176,7 @@ impl RemoteFileSystem {
                 sandbox: sandbox.cloned(),
             })
             .await;
-        self.metadata_requests.lock().await.clear();
+        self.lock_metadata_requests().clear();
         result.map_err(map_remote_error)?;
         Ok(())
     }
@@ -163,13 +188,12 @@ impl RemoteFileSystem {
         options: GetMetadataOptions,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<FileMetadata> {
-        // no-follow 语义与缓存键（仅路径）不同源：跳过 in-flight 共享直发新请求
         if sandbox.is_some() || !options.follow_symlinks {
             return self.get_metadata_uncached(path, options, sandbox).await;
         }
 
         let request = {
-            let mut requests = self.metadata_requests.lock().await;
+            let mut requests = self.lock_metadata_requests();
             requests.retain(|_, in_flight| Arc::strong_count(in_flight) > 1);
             Arc::clone(requests.entry(path.clone()).or_default())
         };
@@ -185,7 +209,7 @@ impl RemoteFileSystem {
             Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
         };
 
-        let mut requests = self.metadata_requests.lock().await;
+        let mut requests = self.lock_metadata_requests();
         if requests
             .get(path)
             .is_some_and(|in_flight| Arc::ptr_eq(in_flight, &request))
@@ -209,7 +233,7 @@ impl RemoteFileSystem {
             .fs_get_metadata(FsGetMetadataParams {
                 path: path.clone(),
                 follow_symlinks: (!options.follow_symlinks).then_some(false),
-                sandbox: sandbox.cloned(),
+                sandbox: read_sandbox(&client, path, sandbox).await?.cloned(),
             })
             .await
             .map_err(map_remote_error)?;
@@ -233,7 +257,7 @@ impl RemoteFileSystem {
         let response = client
             .fs_read_directory(FsReadDirectoryParams {
                 path: path.clone(),
-                sandbox: sandbox.cloned(),
+                sandbox: read_sandbox(&client, path, sandbox).await?.cloned(),
             })
             .await
             .map_err(map_remote_error)?;
@@ -256,27 +280,14 @@ impl RemoteFileSystem {
     ) -> FileSystemResult<WalkOutcome> {
         trace!("remote fs walk");
         let client = self.client.get().await.map_err(map_remote_error)?;
-        let response = match client
+        client
             .fs_walk(FsWalkParams {
                 path: path.clone(),
                 options,
-                sandbox: sandbox.cloned(),
+                sandbox: read_sandbox(&client, path, sandbox).await?.cloned(),
             })
             .await
-        {
-            Ok(response) => response,
-            Err(ExecServerError::Server {
-                code: METHOD_NOT_FOUND_ERROR_CODE,
-                ..
-            }) => {
-                return <Self as ExecutorFileSystem>::walk_via_directory_reads(
-                    self, path, options, sandbox,
-                )
-                .await;
-            }
-            Err(error) => return Err(map_remote_error(error)),
-        };
-        Ok(response)
+            .map_err(map_remote_error)
     }
 
     async fn remove(
@@ -296,7 +307,7 @@ impl RemoteFileSystem {
                 sandbox: sandbox.cloned(),
             })
             .await;
-        self.metadata_requests.lock().await.clear();
+        self.lock_metadata_requests().clear();
         result.map_err(map_remote_error)?;
         Ok(())
     }
@@ -318,13 +329,121 @@ impl RemoteFileSystem {
                 sandbox: sandbox.cloned(),
             })
             .await;
-        self.metadata_requests.lock().await.clear();
+        self.lock_metadata_requests().clear();
         result.map_err(map_remote_error)?;
         Ok(())
     }
 }
 
 impl ExecutorFileSystem for RemoteFileSystem {
+    fn watch_missing(
+        &self,
+        missing: Vec<PathUri>,
+        present: Option<PathUri>,
+    ) -> ExecutorFileSystemFuture<'_, Option<tokio::sync::oneshot::Receiver<()>>> {
+        Box::pin(async move {
+            self.client
+                .get()
+                .await
+                .map_err(map_remote_error)?
+                .fs_watch_missing(missing, present)
+                .await
+                .map_err(map_remote_error)
+        })
+    }
+
+    fn write_file_stream<'a>(
+        &'a self,
+        path: &'a PathUri,
+        contents: BoxStream<'a, FileSystemResult<Bytes>>,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, u64> {
+        Box::pin(async move {
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let _invalidation = MetadataInvalidation(self);
+            let mut contents = contents.map(|chunk| {
+                let chunk = chunk?;
+                if !(1..=FILE_WRITE_CHUNK_SIZE).contains(&chunk.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid file stream block length",
+                    ));
+                }
+                Ok(chunk)
+            });
+            // Choose the legacy write before opening a stream, so an open or write failure
+            // can never cause us to replay a replacement that may have already modified the file.
+            if !client
+                .supports_file_write_streaming()
+                .await
+                .map_err(map_remote_error)?
+            {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = contents.next().await {
+                    bytes.extend_from_slice(&chunk?);
+                }
+                let len = bytes.len() as u64;
+                self.write_file(path, bytes, WriteFileOptions::default(), sandbox)
+                    .await?;
+                return Ok(len);
+            }
+
+            // Dropping the JoinHandle lets the open finish. If it succeeds after cancellation,
+            // Tokio drops the unclaimed registration, which closes that exact handle.
+            let open = client
+                .fs_open(FsOpenParams {
+                    handle_id: Uuid::new_v4().simple().to_string(),
+                    path: path.clone(),
+                    mode: FsOpenMode::Replace,
+                    sandbox: sandbox.cloned(),
+                })
+                .map_ok(move |opened| FileWriteRegistration {
+                    client,
+                    handle_id: opened.handle_id,
+                    active: true,
+                    runtime: tokio::runtime::Handle::current(),
+                });
+            let open = tokio::spawn(open.in_current_span().with_current_subscriber());
+            let mut registration = open
+                .await
+                .map_err(io::Error::other)?
+                .map_err(map_remote_error)?;
+
+            let result: io::Result<u64> = async {
+                let mut written = 0_u64;
+                while let Some(chunk) = contents.next().await {
+                    let chunk = chunk?;
+                    let next_offset = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "file stream offset overflow")
+                    })?;
+                    registration
+                        .client
+                        .fs_write_block(FsWriteBlockParams {
+                            handle_id: registration.handle_id.clone(),
+                            offset: written,
+                            chunk: chunk.to_vec().into(),
+                        })
+                        .await
+                        .map_err(map_remote_error)?;
+                    written = next_offset;
+                }
+                Ok(written)
+            }
+            .await;
+            let close_result = registration
+                .client
+                .fs_close(FsCloseParams {
+                    handle_id: registration.handle_id.clone(),
+                })
+                .await
+                .map_err(map_remote_error);
+            registration.active = close_result.is_err();
+            let written = result?;
+            close_result?;
+            Ok(written)
+        })
+    }
+
     fn canonicalize<'a>(
         &'a self,
         path: &'a PathUri,
@@ -382,6 +501,38 @@ impl ExecutorFileSystem for RemoteFileSystem {
         Box::pin(RemoteFileSystem::get_metadata(self, path, options, sandbox))
     }
 
+    fn get_metadata_batch<'a>(
+        &'a self,
+        paths: &'a [PathUri],
+        options: GetMetadataOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Vec<io::Result<FileMetadata>>> {
+        Box::pin(async move {
+            let Some((first_path, rest)) = paths.split_first() else {
+                return Ok(Vec::new());
+            };
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let convention = first_path.infer_path_convention();
+            if !client.supports_metadata_batch()
+                || !metadata_batch_fits(paths)
+                || rest
+                    .iter()
+                    .any(|path| path.infer_path_convention() != convention)
+            {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let response = client
+                .fs_get_metadata_batch(FsGetMetadataBatchParams {
+                    paths: paths.to_vec(),
+                    follow_symlinks: (!options.follow_symlinks).then_some(false),
+                    sandbox: read_sandbox(&client, first_path, sandbox).await?.cloned(),
+                })
+                .await
+                .map_err(map_remote_error)?;
+            crate::fs_helper::decode_metadata_batch(response, paths.len())
+        })
+    }
+
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
@@ -425,10 +576,75 @@ impl ExecutorFileSystem for RemoteFileSystem {
     }
 }
 
-// 对位 codex a4ee536f01：`remote_sandbox_context` 帮手删除——所有调用点直接
-// `sandbox.cloned()`（policyContext 由 Wire 层在发送侧承载）。
+/// A cancelled write must stop later lookups from joining pre-cancellation metadata requests.
+struct MetadataInvalidation<'a>(&'a RemoteFileSystem);
 
-fn map_remote_error(error: ExecServerError) -> io::Error {
+impl Drop for MetadataInvalidation<'_> {
+    fn drop(&mut self) {
+        self.0.lock_metadata_requests().clear();
+    }
+}
+
+/// Best-effort remote handle cleanup may outlive a cancelled transfer.
+struct FileWriteRegistration {
+    client: ExecServerClient,
+    handle_id: String,
+    active: bool,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for FileWriteRegistration {
+    fn drop(&mut self) {
+        if self.active {
+            let client = self.client.clone();
+            let handle_id = self.handle_id.clone();
+            self.runtime.spawn(async move {
+                let _ = client.fs_close(FsCloseParams { handle_id }).await;
+            });
+        }
+    }
+}
+
+// Older executors sandbox any supplied policy. Omit unrestricted read policies only when
+// their explicit paths are valid for the read target's convention. The executor rejects foreign
+// targets itself; keep uncertain policies intact so it also validates their explicit paths.
+async fn read_sandbox<'a>(
+    client: &ExecServerClient,
+    path: &PathUri,
+    sandbox: Option<&'a FileSystemSandboxContext>,
+) -> FileSystemResult<Option<&'a FileSystemSandboxContext>> {
+    let convention = path.infer_path_convention();
+    let sandbox = sandbox.filter(|sandbox| {
+        if sandbox.should_read_from_sandbox() {
+            return true;
+        }
+        let PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+            ..
+        } = &sandbox.permissions
+        else {
+            return false;
+        };
+        entries.iter().any(|entry| {
+            let FileSystemPath::Path { path } = &entry.path else {
+                return false;
+            };
+            let Some(convention) = convention else {
+                return true;
+            };
+            path.validate_config_path(convention).is_err()
+        })
+    });
+    if sandbox.is_some_and(|sandbox| {
+        sandbox.windows_sandbox_selection == crate::WindowsSandboxSelection::Mxc
+    }) {
+        let info = client.environment_info().await.map_err(map_remote_error)?;
+        crate::sandbox_selection::validate_remote_mxc(&info)?;
+    }
+    Ok(sandbox)
+}
+
+pub(crate) fn map_remote_error(error: ExecServerError) -> io::Error {
     match error {
         ExecServerError::Server { code, message } if code == NOT_FOUND_ERROR_CODE => {
             io::Error::new(io::ErrorKind::NotFound, message)
@@ -439,8 +655,6 @@ fn map_remote_error(error: ExecServerError) -> io::Error {
         ExecServerError::Closed | ExecServerError::Disconnected(_) => {
             io::Error::new(io::ErrorKind::BrokenPipe, "exec-server transport closed")
         }
-        // 对位 codex 39f4277087 remote_file_system.rs:421-423：可重试的准备阶段
-        // 错误按传输断裂上报（BrokenPipe），供调用侧走重试路径。
         error if error.is_retryable_preparation_error() => {
             io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())
         }
@@ -449,7 +663,7 @@ fn map_remote_error(error: ExecServerError) -> io::Error {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(unix, windows)))]
 #[path = "remote_file_system_path_uri_tests.rs"]
 mod path_uri_tests;
 
@@ -489,17 +703,14 @@ mod tests {
         );
     }
 
-    // 对位 codex 39f4277087 remote_file_system.rs:469-488 同名测试。锚点首个用例为
-    // ConnectionAttempt(EnvironmentRegistryHttp{503})；registry 族在 nova 已随
-    // deferred-environment 裁剪（见 client_error.rs 头注），以同为瞬态握手失败的
-    // WebSocketConnectTimeout 代入，同样验证 retryable→BrokenPipe 臂。
     #[test]
     fn preparation_retryability_controls_filesystem_error_kind() {
         let errors = [
             ExecServerError::ConnectionAttempt(Arc::new(
-                ExecServerError::WebSocketConnectTimeout {
-                    url: "ws://127.0.0.1:1/".to_string(),
-                    timeout: std::time::Duration::from_secs(1),
+                ExecServerError::EnvironmentRegistryHttp {
+                    status: http::StatusCode::SERVICE_UNAVAILABLE,
+                    code: None,
+                    message: "registry unavailable".to_string(),
                 },
             )),
             ExecServerError::Protocol("exec-server transport closed".to_string()),

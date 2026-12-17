@@ -1,8 +1,3 @@
-//! 对位 codex 39f4277087 `sandboxing/src/seatbelt_daemon_socket_tests.rs`：
-//! daemon socket 目录保护的端到端实测（macOS sandbox-exec 真跑）。
-//! 适配点：codex_uds 目录函数 → 本 crate `daemon` 模块；CODEX_HOME →
-//! NOVA_EXEC_SERVER_HOME（证明目录与配置无关的语义不变）。
-
 use super::CreateSeatbeltCommandArgsParams;
 use super::MACOS_PATH_TO_SEATBELT_EXECUTABLE;
 use super::create_seatbelt_command_args;
@@ -16,7 +11,7 @@ use std::process::Command;
 
 #[test]
 fn daemon_sockets_are_denied_despite_network_and_tmp_write_grants() {
-    let root = super::daemon::prepare_shared_daemon_socket_directory().unwrap();
+    let root = nova_exec_server_uds::prepare_shared_daemon_socket_directory().unwrap();
     let private = tempfile::tempdir_in(&root).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let socket = private.path().join("rpc.sock");
@@ -72,14 +67,11 @@ assert p.recv(2) == b'ok'
         sandbox_policy_cwd: workspace.path(),
         enforce_managed_network: false,
         managed_network: None,
-        environment_id: None,
-        network: None,
         extra_allow_unix_sockets: &[AbsolutePathBuf::from_absolute_path(root).unwrap()],
     })
     .unwrap();
     let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
         .args(args)
-        // 对位 codex：证明 daemon 目录与配置根无关（本实现路径函数不读任何 env）
         .env("NOVA_EXEC_SERVER_HOME", workspace.path())
         .output()
         .unwrap();

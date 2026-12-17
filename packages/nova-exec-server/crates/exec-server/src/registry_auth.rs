@@ -30,6 +30,7 @@ pub type AuthProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Request, AuthError>> + Send + 'a>>;
 pub type AuthHeadersFuture<'a> =
     Pin<Box<dyn Future<Output = Result<HeaderMap, AuthError>> + Send + 'a>>;
+pub type AuthRefreshFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
 /// 为 Registry HTTP 与 Direct WebSocket 请求附加鉴权。
 ///
@@ -54,6 +55,11 @@ pub trait AuthProvider: Send + Sync {
             request.headers.extend(self.resolve_auth_headers().await?);
             Ok(request)
         })
+    }
+
+    /// Refreshes credentials after an unauthorized response. Static tokens never refresh.
+    fn refresh_after_unauthorized(&self, _rejected: HeaderMap) -> AuthRefreshFuture<'_> {
+        Box::pin(async { false })
     }
 }
 

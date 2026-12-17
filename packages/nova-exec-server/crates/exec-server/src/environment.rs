@@ -1,61 +1,81 @@
-//! 具体执行/文件系统环境（对位 codex `environment.rs`）。
-//!
-//! Noise 远程接入已恢复；能力根发现仍不进入本文件——远程能力发现归
-//! nova 资源体系远程化时按 nova 语义重做。
-
-mod accepted;
+mod connect_options;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
+use std::sync::Mutex;
 use std::sync::RwLock;
+use std::time::Duration;
 
+use arc_swap::ArcSwapOption;
 use nova_exec_server_http_client::HttpClientFactory;
 use nova_exec_server_http_client::OutboundProxyPolicy;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument as _;
-use tracing::instrument::WithSubscriber as _;
 
-use crate::DefaultEnvironmentProvider;
 use crate::EnvironmentConfigReadParams;
 use crate::EnvironmentConfigReadResponse;
-use crate::EnvironmentInfo;
-use crate::EnvironmentProvider;
-use crate::EnvironmentProviderFuture;
-use crate::ExecBackend;
 use crate::ExecServerError;
 use crate::ExecServerRuntimePaths;
 use crate::ExecutorFileSystem;
 use crate::HttpClient;
-use crate::LOCAL_FS;
-use crate::LocalFileSystem;
-use crate::LocalProcess;
-use crate::PreparedEnvironmentManager;
-use crate::PreparedEnvironmentSource;
-use crate::RouteAwareHttpClient;
+use crate::NoiseChannelIdentity;
+use crate::NoiseRendezvousConnectProvider;
 use crate::client::LazyRemoteExecServerClient;
+use crate::client::http_client::RouteAwareHttpClient;
 use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
 use crate::client_api::ExecServerTransportParams;
+use crate::environment_bootstrap::PreparedEnvironmentManager;
+use crate::environment_bootstrap::PreparedEnvironmentSource;
 use crate::environment_config::read_environment_config;
+use crate::environment_provider::DefaultEnvironmentProvider;
 use crate::environment_provider::EnvironmentDefault;
+use crate::environment_provider::EnvironmentProvider;
+use crate::environment_provider::EnvironmentProviderEntry;
 use crate::environment_provider::EnvironmentProviderSnapshot;
 use crate::environment_provider::normalize_exec_server_url;
 use crate::environment_toml::environment_provider_from_config_home;
+use crate::local_file_system::LocalFileSystem;
+use crate::local_process::LocalProcess;
+use crate::process::ExecBackend;
+use crate::protocol::EnvironmentInfo;
+use crate::remote::NoiseRendezvousEnvironmentConfig;
 use crate::remote_file_system::RemoteFileSystem;
 use crate::remote_process::RemoteProcess;
+use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+
+#[path = "environment/accepted.rs"]
+mod accepted;
+
+pub use connect_options::RemoteEnvironmentOptions;
+
+pub const NOVA_EXEC_SERVER_URL_ENV_VAR: &str = "NOVA_EXEC_SERVER_URL";
+pub const NOVA_EXEC_SERVER_NOISE_REGISTRY_URL_ENV_VAR: &str = "NOVA_EXEC_SERVER_NOISE_REGISTRY_URL";
+pub const NOVA_EXEC_SERVER_NOISE_ENVIRONMENT_ID_ENV_VAR: &str =
+    "NOVA_EXEC_SERVER_NOISE_ENVIRONMENT_ID";
+pub const NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR: &str = "NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN";
+pub const NOVA_EXEC_SERVER_NOISE_TENANT_ID_ENV_VAR: &str = "NOVA_EXEC_SERVER_NOISE_TENANT_ID";
 
 /// The current connection state for one concrete environment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnvironmentConnectionState {
     /// An initialized exec-server connection is available.
     Connected,
+    /// An established session is unavailable while its transport is being recovered.
+    Recovering,
     /// No initialized exec-server connection is currently available.
     Disconnected,
 }
 
-/// Owns the execution/filesystem environments available to the Nova runtime.
+/// Outcome of an initial connection operation, including its internal retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionAttemptOutcome {
+    Success,
+    Failure,
+    Cancelled,
+}
+
+/// Owns the execution/filesystem environments available to the Codex runtime.
 ///
 /// `EnvironmentManager` is a shared registry for concrete environments. Its
 /// default constructor preserves the legacy `NOVA_EXEC_SERVER_URL` behavior
@@ -66,7 +86,9 @@ pub enum EnvironmentConnectionState {
 /// use `default_environment().is_some()` as the signal for model-facing
 /// shell/filesystem tool availability.
 ///
-/// Remote environments begin connecting when added to the manager. Filesystem
+/// Ordinary remote environments begin connecting when added to the manager.
+/// Provisioned remote environments connect only after they are selected for use;
+/// their deferred transport waits for provisioning to complete first. Filesystem
 /// and execution backends share the resulting startup and reconnect as needed.
 #[derive(Debug)]
 pub struct EnvironmentManager {
@@ -77,12 +99,12 @@ pub struct EnvironmentManager {
     http_client_factory: HttpClientFactory,
 }
 
+/// Information supplied by the environment owner when an environment is ready.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EnvironmentReadyInfo;
+
 pub const LOCAL_ENVIRONMENT_ID: &str = "local";
 pub const REMOTE_ENVIRONMENT_ID: &str = "remote";
-
-/// `NOVA_EXEC_SERVER_URL` 环境变量：单远程环境的简写通道（对位 codex
-/// `CODEX_EXEC_SERVER_URL`）——`none` 禁用环境访问。
-pub const NOVA_EXEC_SERVER_URL_ENV_VAR: &str = "NOVA_EXEC_SERVER_URL";
 
 /// Non-mutating connection status observed by an environment owner.
 ///
@@ -154,18 +176,22 @@ impl EnvironmentManager {
 
     /// Discovers configured environments without starting remote connections.
     ///
-    /// If `<config home>/config.toml` carries environment keys, they define the
-    /// configured environments. Otherwise this preserves the
+    /// If `NOVA_EXEC_SERVER_HOME/environments.toml` is present, it defines the configured
+    /// environments. Otherwise this preserves the legacy
     /// `NOVA_EXEC_SERVER_URL` behavior.
     pub async fn prepare_from_config_home(
         config_home: impl AsRef<std::path::Path>,
     ) -> Result<PreparedEnvironmentManager, ExecServerError> {
-        let provider = environment_provider_from_config_home(config_home.as_ref())?;
-        let source = PreparedEnvironmentSource::Snapshot(provider.snapshot().await?);
+        let source = if let Some(config) = noise_environment_config_from_env()? {
+            PreparedEnvironmentSource::Noise(config)
+        } else {
+            let provider = environment_provider_from_config_home(config_home.as_ref())?;
+            PreparedEnvironmentSource::Snapshot(provider.snapshot().await?)
+        };
         Ok(PreparedEnvironmentManager { source })
     }
 
-    /// Builds a manager from the exec-server config home with an explicit outbound HTTP policy.
+    /// Builds a manager from `NOVA_EXEC_SERVER_HOME` with an explicit outbound HTTP policy.
     pub async fn from_config_home(
         config_home: impl AsRef<std::path::Path>,
         local_runtime_paths: Option<ExecServerRuntimePaths>,
@@ -178,8 +204,12 @@ impl EnvironmentManager {
 
     /// Discovers environment-variable environments without starting connections.
     pub async fn prepare_from_env() -> Result<PreparedEnvironmentManager, ExecServerError> {
-        let provider = DefaultEnvironmentProvider::from_env();
-        let source = PreparedEnvironmentSource::Snapshot(provider.snapshot().await?);
+        let source = if let Some(config) = noise_environment_config_from_env()? {
+            PreparedEnvironmentSource::Noise(config)
+        } else {
+            let provider = DefaultEnvironmentProvider::from_env();
+            PreparedEnvironmentSource::Snapshot(provider.snapshot().await?)
+        };
         Ok(PreparedEnvironmentManager { source })
     }
 
@@ -191,6 +221,33 @@ impl EnvironmentManager {
         Self::prepare_from_env()
             .await?
             .build(local_runtime_paths, http_client_factory)
+    }
+
+    pub(crate) fn from_noise_environment_config(
+        config: NoiseRendezvousEnvironmentConfig,
+        local_runtime_paths: Option<ExecServerRuntimePaths>,
+        http_client_factory: HttpClientFactory,
+    ) -> Result<Self, ExecServerError> {
+        let connect_provider = config.into_connect_provider(http_client_factory.clone())?;
+        let manager = Self {
+            default_environment: Some(REMOTE_ENVIRONMENT_ID.to_string()),
+            environments: RwLock::new(HashMap::new()),
+            local_environment: None,
+            local_runtime_paths,
+            http_client_factory,
+        };
+        let identity = noise_channel_identity()?;
+        let environment = Arc::new(Environment::remote_with_transport(
+            ExecServerTransportParams::NoiseRendezvous {
+                provider: connect_provider,
+                identity,
+            },
+            manager.local_runtime_paths.clone(),
+            manager.http_client_factory.clone(),
+            (),
+        ));
+        manager.insert_environment(REMOTE_ENVIRONMENT_ID.to_string(), environment)?;
+        Ok(manager)
     }
 
     /// Builds a test-only manager that keeps the provider default while also
@@ -242,7 +299,12 @@ impl EnvironmentManager {
         } else {
             None
         };
-        for (id, transport) in environments {
+        for EnvironmentProviderEntry {
+            id,
+            transport,
+            skills,
+        } in environments
+        {
             if id.is_empty() {
                 return Err(ExecServerError::Protocol(
                     "environment id cannot be empty".to_string(),
@@ -257,6 +319,7 @@ impl EnvironmentManager {
                 transport,
                 /*local_runtime_paths*/ None,
                 http_client_factory.clone(),
+                skills,
             );
             if environment_map
                 .insert(id.clone(), Arc::new(environment))
@@ -337,6 +400,66 @@ impl EnvironmentManager {
             .cloned()
     }
 
+    /// Removes a registration without invalidating existing handles or changing the default ID.
+    /// The caller must coordinate removal with use and registration. The returned environment
+    /// remains alive until its last handle is dropped, outside the registry lock.
+    pub fn remove_environment(&self, environment_id: &str) -> Option<Arc<Environment>> {
+        self.environments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(environment_id)
+    }
+
+    /// Records a Ready or Failed provisioning result for an environment.
+    ///
+    /// Ordinary environments are ignored. A provisioned environment keeps the same `Arc` from
+    /// Pending through Ready or Failed, and is created if the report arrives first.
+    ///
+    /// Ready updates capability roots and can recover a failed provisioning attempt. Failed keeps
+    /// the first error until a Ready report arrives; a late failure cannot replace Ready. Invalid
+    /// Ready information fails an existing Pending environment but does not create a missing one.
+    ///
+    /// This only updates provisioning. The connection starts when the environment is selected.
+    pub fn report_environment_provisioning_status(
+        &self,
+        environment_id: String,
+        readiness: Result<EnvironmentReadyInfo, String>,
+        provider_if_missing: Arc<dyn NoiseRendezvousConnectProvider>,
+    ) -> Result<Option<Arc<Environment>>, ExecServerError> {
+        validate_environment_id(&environment_id)?;
+        let mut environments = self
+            .environments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(environment) = environments.get(&environment_id).cloned() {
+            if environment.provisioning_status_tx.is_none() {
+                return Ok(None);
+            }
+            match readiness {
+                Ok(ready_info) => environment.apply_ready_report(ready_info),
+                Err(error) => {
+                    environment.apply_error_report(&environment_id, error)?;
+                }
+            }
+            return Ok(Some(environment));
+        }
+
+        let environment = match readiness {
+            Ok(ready_info) => {
+                let environment = Arc::new(
+                    self.provisioning_noise_environment(provider_if_missing, Some(Ok(())))?,
+                );
+                environment.ready_info.store(Some(Arc::new(ready_info)));
+                environment
+            }
+            Err(error) => Arc::new(
+                self.provisioning_noise_environment(provider_if_missing, Some(Err(error)))?,
+            ),
+        };
+        environments.insert(environment_id, Arc::clone(&environment));
+        Ok(Some(environment))
+    }
+
     /// Returns the outbound HTTP policy carried by this manager.
     pub fn http_client_factory(&self) -> &HttpClientFactory {
         &self.http_client_factory
@@ -360,17 +483,81 @@ impl EnvironmentManager {
         exec_server_url: String,
         connect_timeout: Option<std::time::Duration>,
     ) -> Result<(), ExecServerError> {
-        validate_environment_id(&environment_id)?;
-        let exec_server_url = validate_remote_exec_server_url(exec_server_url)?;
-        let environment = Arc::new(Environment::remote_with_transport(
-            ExecServerTransportParams::websocket_url(
+        self.upsert_environment_with_options(
+            environment_id,
+            RemoteEnvironmentOptions {
                 exec_server_url,
-                connect_timeout.unwrap_or(DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT),
-            ),
+                connect_timeout,
+                http_headers: HashMap::new(),
+            },
+            (),
+        )
+    }
+
+    /// Adds or replaces a direct environment with trusted host-owned connection options.
+    ///
+    /// Invalid headers and WebSocket-controlled handshake headers are rejected
+    /// before the environment is registered. Valid headers are retained for
+    /// automatic reconnects without changing existing URL-only environment APIs.
+    pub fn upsert_environment_with_options(
+        &self,
+        environment_id: String,
+        options: RemoteEnvironmentOptions,
+        skills: (),
+    ) -> Result<(), ExecServerError> {
+        validate_environment_id(&environment_id)?;
+        let transport = options.into_transport_params()?;
+        let environment = Environment::remote_with_transport(
+            transport,
             self.local_runtime_paths.clone(),
             self.http_client_factory.clone(),
-        ));
-        self.insert_environment(environment_id, environment)
+            skills,
+        );
+        self.insert_environment(environment_id, Arc::new(environment))
+    }
+
+    /// Returns the stable environment for an ID, creating it as pending when absent.
+    pub fn materialize_pending_noise_environment(
+        &self,
+        environment_id: String,
+        provider: Arc<dyn NoiseRendezvousConnectProvider>,
+    ) -> Result<Arc<Environment>, ExecServerError> {
+        validate_environment_id(&environment_id)?;
+        let mut environments = self
+            .environments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(environment) = environments.get(&environment_id) {
+            if environment.provisioning_status_tx.is_none() {
+                return Err(ExecServerError::ProvisioningModeConflict { environment_id });
+            }
+            return Ok(Arc::clone(environment));
+        }
+
+        let environment =
+            Arc::new(self.provisioning_noise_environment(provider, /*initial_result*/ None)?);
+        environments.insert(environment_id, Arc::clone(&environment));
+        Ok(environment)
+    }
+
+    fn provisioning_noise_environment(
+        &self,
+        provider: Arc<dyn NoiseRendezvousConnectProvider>,
+        initial_result: Option<Result<(), String>>,
+    ) -> Result<Environment, ExecServerError> {
+        let identity = noise_channel_identity()?;
+        let (provisioning_status_tx, provisioning_status_rx) = watch::channel(initial_result);
+        let mut environment = Environment::remote_with_transport(
+            ExecServerTransportParams::Deferred(Box::new(crate::client_api::Deferred {
+                readiness: provisioning_status_rx,
+                transport: ExecServerTransportParams::NoiseRendezvous { provider, identity },
+            })),
+            self.local_runtime_paths.clone(),
+            self.http_client_factory.clone(),
+            (),
+        );
+        environment.provisioning_status_tx = Some(provisioning_status_tx);
+        Ok(environment)
     }
 
     fn insert_environment(
@@ -391,6 +578,14 @@ impl EnvironmentManager {
     }
 }
 
+fn noise_channel_identity() -> Result<NoiseChannelIdentity, ExecServerError> {
+    NoiseChannelIdentity::generate().map_err(|error| {
+        ExecServerError::Protocol(format!(
+            "failed to generate Noise harness identity: {error}"
+        ))
+    })
+}
+
 fn validate_environment_id(environment_id: &str) -> Result<(), ExecServerError> {
     if environment_id.is_empty() {
         return Err(ExecServerError::Protocol(
@@ -405,16 +600,46 @@ fn validate_environment_id(environment_id: &str) -> Result<(), ExecServerError> 
     Ok(())
 }
 
-fn validate_remote_exec_server_url(exec_server_url: String) -> Result<String, ExecServerError> {
-    let (exec_server_url, disabled) = normalize_exec_server_url(Some(exec_server_url));
-    if disabled {
-        return Err(ExecServerError::Protocol(
-            "remote environment cannot use disabled exec-server url".to_string(),
-        ));
-    }
-    exec_server_url.ok_or_else(|| {
-        ExecServerError::Protocol("remote environment requires an exec-server url".to_string())
-    })
+fn noise_environment_config_from_env()
+-> Result<Option<NoiseRendezvousEnvironmentConfig>, ExecServerError> {
+    noise_environment_config_from_values(
+        optional_environment_value(NOVA_EXEC_SERVER_NOISE_REGISTRY_URL_ENV_VAR),
+        optional_environment_value(NOVA_EXEC_SERVER_NOISE_ENVIRONMENT_ID_ENV_VAR),
+        optional_environment_value(NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR),
+        optional_environment_value(NOVA_EXEC_SERVER_NOISE_TENANT_ID_ENV_VAR),
+    )
+}
+
+fn noise_environment_config_from_values(
+    registry_url: Option<String>,
+    environment_id: Option<String>,
+    auth_token: Option<String>,
+    tenant_id: Option<String>,
+) -> Result<Option<NoiseRendezvousEnvironmentConfig>, ExecServerError> {
+    let (registry_url, environment_id, auth_token) =
+        match (registry_url, environment_id, auth_token) {
+            (None, None, None) => return Ok(None),
+            (Some(registry_url), Some(environment_id), Some(auth_token)) => {
+                (registry_url, environment_id, auth_token)
+            }
+            _ => {
+                return Err(ExecServerError::EnvironmentRegistryConfig(format!(
+                    "Noise environment requires {NOVA_EXEC_SERVER_NOISE_REGISTRY_URL_ENV_VAR}, \
+{NOVA_EXEC_SERVER_NOISE_ENVIRONMENT_ID_ENV_VAR}, and \
+{NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR}"
+                )));
+            }
+        };
+
+    NoiseRendezvousEnvironmentConfig::new(registry_url, environment_id, auth_token, tenant_id)
+        .map(Some)
+}
+
+fn optional_environment_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Concrete execution/filesystem environment selected for a session.
@@ -423,9 +648,14 @@ fn validate_remote_exec_server_url(exec_server_url: String) -> Result<String, Ex
 /// paths used by filesystem helpers.
 #[derive(Clone)]
 pub struct Environment {
+    skills: (),
     remote_client: Option<LazyRemoteExecServerClient>,
+    ready_info: Arc<ArcSwapOption<EnvironmentReadyInfo>>,
+    // No sender means an ordinary environment. A provisioned environment retains a sender whose
+    // value is None while Pending, Some(Ok(())) when Ready, or Some(Err(error)) when Failed.
+    provisioning_status_tx: Option<watch::Sender<Option<Result<(), String>>>>,
     // Dropping the environment stops unfinished background startup work.
-    startup_task: Arc<StdMutex<Option<AbortOnDropHandle<()>>>>,
+    startup_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>>,
     exec_backend: Arc<dyn ExecBackend>,
     filesystem: Arc<dyn ExecutorFileSystem>,
     http_client: Arc<dyn HttpClient>,
@@ -437,7 +667,10 @@ impl Environment {
     pub fn default_for_tests() -> Self {
         Self {
             remote_client: None,
-            startup_task: Arc::new(StdMutex::new(None)),
+            skills: (),
+            ready_info: Arc::new(ArcSwapOption::empty()),
+            provisioning_status_tx: None,
+            startup_task: Arc::new(Mutex::new(None)),
             exec_backend: Arc::new(LocalProcess::default()),
             filesystem: Arc::new(LocalFileSystem::unsandboxed()),
             // Test-only construction has no application config from which to resolve proxy policy.
@@ -500,6 +733,7 @@ impl Environment {
                 ),
                 local_runtime_paths,
                 http_client_factory,
+                (),
             ),
             None => match local_runtime_paths {
                 Some(local_runtime_paths) => Self::local(local_runtime_paths, http_client_factory),
@@ -514,7 +748,10 @@ impl Environment {
     ) -> Self {
         Self {
             remote_client: None,
-            startup_task: Arc::new(StdMutex::new(None)),
+            skills: (),
+            ready_info: Arc::new(ArcSwapOption::empty()),
+            provisioning_status_tx: None,
+            startup_task: Arc::new(Mutex::new(None)),
             exec_backend: Arc::new(LocalProcess::with_local_runtime_paths(
                 local_runtime_paths.clone(),
             )),
@@ -530,14 +767,16 @@ impl Environment {
         remote_transport: ExecServerTransportParams,
         local_runtime_paths: Option<ExecServerRuntimePaths>,
         http_client_factory: HttpClientFactory,
+        skills: (),
     ) -> Self {
         let client = LazyRemoteExecServerClient::new(remote_transport, http_client_factory);
-        Self::remote_with_client(client, local_runtime_paths)
+        Self::remote_with_client(client, local_runtime_paths, skills)
     }
 
     pub(crate) fn remote_with_client(
         client: LazyRemoteExecServerClient,
         local_runtime_paths: Option<ExecServerRuntimePaths>,
+        skills: (),
     ) -> Self {
         let exec_backend: Arc<dyn ExecBackend> = Arc::new(RemoteProcess::new(client.clone()));
         let filesystem: Arc<dyn ExecutorFileSystem> =
@@ -545,7 +784,10 @@ impl Environment {
 
         Self {
             remote_client: Some(client.clone()),
-            startup_task: Arc::new(StdMutex::new(None)),
+            skills,
+            ready_info: Arc::new(ArcSwapOption::empty()),
+            provisioning_status_tx: None,
+            startup_task: Arc::new(Mutex::new(None)),
             exec_backend,
             filesystem,
             http_client: Arc::new(client),
@@ -555,6 +797,64 @@ impl Environment {
 
     pub fn is_remote(&self) -> bool {
         self.remote_client.is_some()
+    }
+
+    fn apply_error_report(
+        &self,
+        environment_id: &str,
+        error: String,
+    ) -> Result<(), ExecServerError> {
+        let Some(provisioning_status_tx) = &self.provisioning_status_tx else {
+            return Ok(());
+        };
+        let mut transition_error = None;
+        provisioning_status_tx.send_if_modified(|current| match current.as_ref() {
+            None => {
+                *current = Some(Err(error.clone()));
+                true
+            }
+            Some(Ok(())) => {
+                transition_error = Some(ExecServerError::Protocol(format!(
+                    "environment `{environment_id}` is already ready, but a later provisioning report failed: {error}"
+                )));
+                false
+            }
+            Some(Err(_)) => false,
+        });
+
+        transition_error.map_or(Ok(()), Err)
+    }
+
+    fn apply_ready_report(&self, ready_info: EnvironmentReadyInfo) {
+        let Some(provisioning_status_tx) = &self.provisioning_status_tx else {
+            return;
+        };
+        provisioning_status_tx.send_if_modified(|current| {
+            self.ready_info.store(Some(Arc::new(ready_info.clone())));
+            let was_ready = matches!(current, Some(Ok(())));
+            *current = Some(Ok(()));
+            !was_ready
+        });
+    }
+
+    /// Returns a snapshot of the last accepted Ready report.
+    ///
+    /// `None` means no Ready report has been accepted, including for ordinary environments.
+    /// A report with no capability roots is distinct from `None`. The snapshot does not change
+    /// when later reports arrive and does not indicate whether the connection is healthy.
+    pub fn last_ready_info(&self) -> Option<Arc<EnvironmentReadyInfo>> {
+        self.ready_info.load_full()
+    }
+
+    /// Observes initial connection attempts from the end of provisioning through client installation.
+    /// Register before connecting. The first observer wins; past attempts and reconnections are omitted.
+    pub fn observe_connection_attempts(
+        &self,
+        observer: impl Fn(std::time::Duration, ConnectionAttemptOutcome) + Send + Sync + 'static,
+    ) {
+        if let Some(client) = &self.remote_client {
+            let _ = client.connection_observer.set(Arc::new(observer));
+        }
     }
 
     /// Subscribes to the current connection state for this remote environment.
@@ -584,28 +884,54 @@ impl Environment {
         }
     }
 
+    /// Registration on the installed Noise session, without connecting or refreshing it.
+    ///
+    /// Returns `None` before a session is installed and for non-Noise environments.
+    /// A registry lookup does not change this value until the new connection is
+    /// installed. Recovery may renew the registration while preserving the session.
+    /// Callers that authorize asynchronously must check the snapshot again before
+    /// admitting work.
+    pub fn cached_executor_registration_id(&self) -> Option<String> {
+        self.remote_client
+            .as_ref()
+            .and_then(LazyRemoteExecServerClient::cached_executor_registration_id)
+    }
+
+    /// Identifies the initialized executor session; transport recovery preserves this ID.
+    pub(crate) async fn executor_session_id(&self) -> Result<Option<String>, ExecServerError> {
+        match &self.remote_client {
+            Some(client) => Ok(client.get().await?.session_id()),
+            None => Ok(None),
+        }
+    }
+
     /// Refresh the connection to the executor currently registered for this environment.
     ///
     /// # Caller contract
     ///
     /// Call after a planned replacement has registered and become available under the
-    /// same environment ID. This method does not provision or destroy executors. It
-    /// requires a remote environment; the local environment returns an error.
+    /// same environment ID. This method does not provision or destroy executors, or
+    /// wait for the registry to identify a particular replacement. It requires a remote
+    /// Noise registry-backed environment; other environment types return an error.
     ///
     /// # Session behavior
     ///
-    /// Retirement cancels old recovery, fails its outstanding work and process handles,
-    /// and never replays commands. The environment object and filesystem handle remain
-    /// usable through the new connection. The live readiness check rejects a recovering
-    /// connection.
+    /// A fresh registry lookup determines whether the current session can be reused.
+    /// A changed registration or executor key, or a failed or missing session, causes a fresh connection
+    /// without resuming the old session. Retirement cancels old recovery, fails its
+    /// outstanding work and process handles, and never replays commands. The environment
+    /// object and filesystem handle remain usable through the new connection.
+    /// A matching registration and executor key preserve a session that has not failed, including one
+    /// that is recovering; the live readiness check rejects a recovering connection.
     ///
     /// # Completion and errors
     ///
     /// Success means the selected connection answered a live status RPC, not merely that
     /// metadata was cached. Refresh bypasses the old session's recovery deadline, but
-    /// connection and status RPC timeouts still apply. Errors after retirement do not
-    /// restore the old session. Ordinary disconnect recovery is unchanged unless refresh
-    /// retires the session.
+    /// registry lookup, connection, and status RPC timeouts still apply. If the initial
+    /// registry lookup fails, refresh leaves the old session untouched; errors after
+    /// retirement do not restore it. Ordinary disconnect recovery is unchanged unless
+    /// refresh retires the session.
     #[tracing::instrument(
         name = "exec_server.environment.refresh_connection",
         skip_all,
@@ -621,6 +947,7 @@ impl Environment {
     }
 
     /// Fetches uncached metadata, connecting or waiting for recovery as needed.
+    // TODO: Remove after app-server migrates off of force_environment_info.
     #[tracing::instrument(
         name = "exec_server.environment.force_info",
         skip_all,
@@ -643,6 +970,26 @@ impl Environment {
             None => read_environment_config(params)
                 .await
                 .map_err(|error| ExecServerError::Protocol(error.to_string())),
+        }
+    }
+
+    /// Reads configuration with a timeout for the remote RPC once connected.
+    /// Remote transports without a reconnect strategy remain open after a timeout.
+    /// Local reads retain their existing behavior without a timeout.
+    pub async fn read_environment_config_with_timeout(
+        &self,
+        params: EnvironmentConfigReadParams,
+        rpc_timeout: Duration,
+    ) -> Result<EnvironmentConfigReadResponse, ExecServerError> {
+        match &self.remote_client {
+            Some(client) => {
+                client
+                    .get()
+                    .await?
+                    .read_environment_config_with_timeout(params, rpc_timeout)
+                    .await
+            }
+            None => self.read_environment_config(params).await,
         }
     }
 
@@ -737,6 +1084,11 @@ impl Environment {
         Arc::clone(&self.filesystem)
     }
 
+    /// Borrows the shared filesystem identity without extending the environment's lifetime.
+    pub fn filesystem_ref(&self) -> &Arc<dyn ExecutorFileSystem> {
+        &self.filesystem
+    }
+
     /// Returns a filesystem view that fails instead of starting or waiting for a connection.
     pub fn get_filesystem_without_reconnect(&self) -> Arc<dyn ExecutorFileSystem> {
         match &self.remote_client {
@@ -749,17 +1101,29 @@ impl Environment {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use super::Environment;
+    use super::EnvironmentManager;
+    use super::EnvironmentObservedStatus;
+    use super::LOCAL_ENVIRONMENT_ID;
+    use super::REMOTE_ENVIRONMENT_ID;
+    use super::noise_environment_config_from_values;
+    use crate::ExecServerRuntimePaths;
+    use crate::ProcessId;
+    use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
+    use crate::client_api::ExecServerTransportParams;
+    use crate::client_api::StdioExecServerCommand;
+    use crate::environment_provider::EnvironmentDefault;
+    use crate::environment_provider::EnvironmentProviderEntry;
+    use crate::environment_provider::EnvironmentProviderSnapshot;
+    use nova_exec_server_http_client::HttpClientFactory;
+    use nova_exec_server_http_client::OutboundProxyPolicy;
     use nova_exec_server_utils_path_uri::PathUri;
     use pretty_assertions::assert_eq;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
-
-    use super::*;
-    use crate::ExecParams;
-    use crate::ProcessId;
-    use crate::client_api::StdioExecServerCommand;
 
     fn legacy_http_client_factory() -> HttpClientFactory {
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault)
@@ -775,7 +1139,7 @@ mod tests {
     fn test_runtime_paths() -> ExecServerRuntimePaths {
         ExecServerRuntimePaths::new(
             std::env::current_exe().expect("current exe"),
-            /*nova_linux_sandbox_exe*/ None,
+            /*executor_linux_sandbox_exe*/ None,
         )
         .expect("runtime paths")
     }
@@ -799,6 +1163,41 @@ mod tests {
             info.temp_dir,
             PathUri::from_host_native_path(std::env::temp_dir()).ok()
         );
+    }
+
+    #[tokio::test]
+    async fn noise_environment_config_selects_remote_as_default() {
+        let config = noise_environment_config_from_values(
+            Some("http://registry.example/api".to_string()),
+            Some("environment-requested".to_string()),
+            Some("registry-token".to_string()),
+            Some("workspace-123".to_string()),
+        )
+        .expect("parse noise environment configuration")
+        .expect("noise environment configuration");
+
+        let manager = EnvironmentManager::from_noise_environment_config(
+            config,
+            /*local_runtime_paths*/ None,
+            HttpClientFactory::new(OutboundProxyPolicy::RespectSystemProxy),
+        )
+        .expect("build environment manager");
+
+        assert_eq!(
+            manager.http_client_factory().outbound_proxy_policy(),
+            OutboundProxyPolicy::RespectSystemProxy
+        );
+        assert_eq!(
+            manager.default_environment_id(),
+            Some(REMOTE_ENVIRONMENT_ID)
+        );
+        assert!(
+            manager
+                .default_environment()
+                .expect("remote environment")
+                .is_remote()
+        );
+        assert_local_environment_unavailable(&manager);
     }
 
     #[tokio::test]
@@ -895,10 +1294,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_builds_from_snapshot() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![(
-                REMOTE_ENVIRONMENT_ID.to_string(),
-                prepared_websocket_environment(),
-            )],
+            environments: vec![EnvironmentProviderEntry {
+                id: REMOTE_ENVIRONMENT_ID.to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId(REMOTE_ENVIRONMENT_ID.to_string()),
             include_local: false,
         };
@@ -926,7 +1326,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_empty_environment_id() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: false,
         };
@@ -946,10 +1350,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_provider_supplied_local_environment() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![(
-                LOCAL_ENVIRONMENT_ID.to_string(),
-                prepared_websocket_environment(),
-            )],
+            environments: vec![EnvironmentProviderEntry {
+                id: LOCAL_ENVIRONMENT_ID.to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: false,
         };
@@ -969,7 +1374,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_uses_explicit_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId("devbox".to_string()),
             include_local: true,
         };
@@ -991,7 +1400,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_disables_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: true,
         };
@@ -1015,7 +1428,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_unknown_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId("missing".to_string()),
             include_local: true,
         };
@@ -1154,6 +1571,25 @@ mod tests {
             .expect("second remote environment");
         assert!(second.is_remote());
         assert!(!Arc::ptr_eq(&first, &second));
+
+        let removed = manager
+            .remove_environment("executor-a")
+            .expect("removed remote environment");
+        assert!(Arc::ptr_eq(&second, &removed));
+        assert!(manager.get_environment("executor-a").is_none());
+        assert!(manager.remove_environment("executor-a").is_none());
+
+        manager
+            .upsert_environment(
+                "executor-a".to_string(),
+                "ws://127.0.0.1:8765".to_string(),
+                /*connect_timeout*/ None,
+            )
+            .expect("replacement remote environment");
+        let replacement = manager
+            .get_environment("executor-a")
+            .expect("registered replacement");
+        assert!(!Arc::ptr_eq(&removed, &replacement));
     }
 
     #[tokio::test]
@@ -1182,7 +1618,7 @@ mod tests {
         let environment = Environment::remote_with_transport(
             ExecServerTransportParams::StdioCommand {
                 command: StdioExecServerCommand {
-                    program: "nova-missing-exec-server-for-test".to_string(),
+                    program: "codex-missing-exec-server-for-test".to_string(),
                     args: Vec::new(),
                     env: HashMap::new(),
                     cwd: None,
@@ -1191,6 +1627,7 @@ mod tests {
             },
             /*local_runtime_paths*/ None,
             legacy_http_client_factory(),
+            (),
         );
 
         assert_eq!(
@@ -1204,7 +1641,7 @@ mod tests {
     async fn environment_manager_leaves_stdio_environment_lazy() {
         let transport = ExecServerTransportParams::StdioCommand {
             command: StdioExecServerCommand {
-                program: "nova-missing-exec-server-for-test".to_string(),
+                program: "codex-missing-exec-server-for-test".to_string(),
                 args: Vec::new(),
                 env: HashMap::new(),
                 cwd: None,
@@ -1213,7 +1650,11 @@ mod tests {
         };
         let manager = EnvironmentManager::from_snapshot(
             EnvironmentProviderSnapshot {
-                environments: vec![("stdio".to_string(), transport)],
+                environments: vec![EnvironmentProviderEntry {
+                    id: "stdio".to_string(),
+                    transport,
+                    skills: Default::default(),
+                }],
                 default: EnvironmentDefault::Disabled,
                 include_local: false,
             },
@@ -1250,6 +1691,16 @@ mod tests {
         let environment = manager
             .get_environment("executor-a")
             .expect("first remote environment");
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        environment.observe_connection_attempts(move |_, outcome| {
+            observed_tx
+                .send(outcome)
+                .expect("record cancelled connection");
+        });
+        let _connection = timeout(Duration::from_secs(1), first_listener.accept())
+            .await
+            .expect("connection should start")
+            .expect("accept initial connection");
         let startup_abort = environment
             .startup_task
             .lock()
@@ -1280,6 +1731,11 @@ mod tests {
         })
         .await
         .expect("replacing the environment should cancel its startup task");
+        assert_eq!(
+            observed_rx.try_recv(),
+            Ok(super::ConnectionAttemptOutcome::Cancelled)
+        );
+        assert!(observed_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1307,7 +1763,7 @@ mod tests {
         let response = environment
             .get_exec_backend()
             .start(crate::ExecParams {
-                metadata: None,
+                metadata: Default::default(),
                 process_id: ProcessId::from("default-env-proc"),
                 argv: vec!["true".to_string()],
                 cwd: PathUri::from_host_native_path(
@@ -1350,7 +1806,7 @@ mod tests {
         let result = environment
             .get_exec_backend()
             .start(crate::ExecParams {
-                metadata: None,
+                metadata: Default::default(),
                 process_id: ProcessId::from("local-sandbox-proc"),
                 argv: vec!["true".to_string()],
                 cwd: PathUri::from_host_native_path(
@@ -1376,7 +1832,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "exec-server rejected request (-32602): sandbox cwd URI `{sandbox_cwd}` is not valid on this exec-server host: {source}"
+                "exec-server rejected request (-32602): failed to prepare process sandbox: invalid sandbox policy cwd: {source}"
             )
         );
     }

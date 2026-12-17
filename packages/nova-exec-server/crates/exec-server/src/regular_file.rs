@@ -8,25 +8,8 @@ use tokio::io::AsyncReadExt as _;
 
 use crate::protocol::FsOpenMode;
 
-/// 开门模式（内部与 fs helper IPC 共用）：与线上 fs/open 的
-/// `FsOpenMode`（read|replace）一致；serde 形状供 helper IPC 使用。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum OpenMode {
-    /// 打开既有文件只读（缺省，与线上 fs/open 同）
-    #[default]
-    Read,
-    Replace,
-}
-
-impl From<FsOpenMode> for OpenMode {
-    fn from(mode: FsOpenMode) -> Self {
-        match mode {
-            FsOpenMode::Read => Self::Read,
-            FsOpenMode::Replace => Self::Replace,
-        }
-    }
-}
+/// 开门模式（内部与 fs helper IPC 共用）：直接复用线上 `FsOpenMode`。
+pub(crate) type OpenMode = FsOpenMode;
 
 /// 对位 codex c39bfa4c8f `regular_file::open(path, mode)`：spawn_blocking 包同步开。
 pub(crate) async fn open(path: &Path, mode: OpenMode) -> io::Result<tokio::fs::File> {

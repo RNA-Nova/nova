@@ -17,6 +17,40 @@ pub fn find_nova_exec_server_home() -> std::io::Result<AbsolutePathBuf> {
     find_nova_exec_server_home_from_env(nova_exec_server_home_env.as_deref())
 }
 
+/// 解析 executor home `config.toml` 顶层的 `allow_symlinked_nova_home` 宽松项。
+///
+/// 返回启用时允许的"起始 home"：优先保留 `NOVA_EXEC_SERVER_HOME` 配置的别名
+/// 形式（canonical 目标必须等于实际 executor home），否则用 home 本体。
+/// 配置缺失/未启用/解析失败一律返回 None（宽松项宁可不生效也不炸服务）。
+///
+/// 调用方负责平台门控（macOS Seatbelt 可写根软链检查是唯一消费方）。
+/// CLI（exec-server-cli）与集成测试夹具（exec-server/tests/common）共用本函数，
+/// 避免两处漂移（对位 codex `codex_config::allowed_symlinked_codex_home` 由
+/// CLI 与测试二进制分派共用同一份逻辑）。
+pub fn allowed_symlinked_nova_home_from_config() -> Option<AbsolutePathBuf> {
+    let home = find_nova_exec_server_home().ok()?;
+    let config_text = std::fs::read_to_string(home.join("config.toml")).ok()?;
+    if !allow_symlinked_nova_home_enabled(&config_text) {
+        return None;
+    }
+
+    // 保留 NOVA_EXEC_SERVER_HOME 配置的别名形式，但其规范化目标必须等于
+    // 实际 executor home（对位 codex allowed_symlinked_codex_home）。
+    let configured_alias = std::env::var_os("NOVA_EXEC_SERVER_HOME")
+        .filter(|path| !path.is_empty())
+        .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
+        .filter(|path| path.canonicalize().ok().as_ref() == Some(&home));
+    configured_alias.or(Some(home))
+}
+
+fn allow_symlinked_nova_home_enabled(config_text: &str) -> bool {
+    config_text
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|config| config.get("allow_symlinked_nova_home")?.as_bool())
+        .unwrap_or(false)
+}
+
 fn find_nova_exec_server_home_from_env(
     nova_exec_server_home_env: Option<&str>,
 ) -> std::io::Result<AbsolutePathBuf> {
@@ -139,5 +173,27 @@ mod tests {
         expected.push(".nova/exec-server");
         let expected = AbsolutePathBuf::from_absolute_path(expected).expect("absolute home");
         assert_eq!(resolved, expected);
+    }
+}
+
+#[cfg(test)]
+mod symlink_opt_out_tests {
+    use super::allow_symlinked_nova_home_enabled;
+
+    // 对位原 exec-server-cli symlink_config_tests::parses_symlink_opt_out_flag：
+    // 解析逻辑随 allowed_symlinked_nova_home_from_config 迁入本 crate，测试随之迁移。
+    #[test]
+    fn parses_symlink_opt_out_flag() {
+        assert!(allow_symlinked_nova_home_enabled(
+            "allow_symlinked_nova_home = true\n"
+        ));
+        assert!(!allow_symlinked_nova_home_enabled(
+            "allow_symlinked_nova_home = false\n"
+        ));
+        assert!(!allow_symlinked_nova_home_enabled(
+            "allow_symlinked_nova_home = \"yes\"\n"
+        ));
+        assert!(!allow_symlinked_nova_home_enabled("[otel]\n"));
+        assert!(!allow_symlinked_nova_home_enabled("not valid toml"));
     }
 }

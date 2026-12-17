@@ -56,57 +56,97 @@ fn optional_socket_policy_preserves_input_and_resolves_at_remote_boundary() {
     }
 }
 
-/// 对位 codex 39f4277087 `round_trip_preserves_supported_effective_settings`。
-/// nova 适配点：Platform 维度已裁（`from_remote_launch_config` 不再收 executor_os，
-/// 一律按本机语义校验），锚点的 (Platform, socket) 四行循环收敛为本机单行，
-/// socket 取 unix 路径（与本文件其他用例一致）。
+/// 对位锚点 `round_trip_preserves_supported_effective_settings`；凭证经纪用例随裁点排除。
 #[tokio::test]
 async fn round_trip_preserves_supported_effective_settings() {
-    let mut config = NetworkProxyConfig {
+    for (executor_os, socket) in [
+        (crate::Platform::Linux, "/var/run/example.sock"),
+        (crate::Platform::Macos, "/var/run/example.sock"),
+        (crate::Platform::Windows, r"C:\example.sock"),
+        (crate::Platform::Unknown, r"C:\example.sock"),
+    ] {
+        let mut config = NetworkProxyConfig {
+            enabled: true,
+            enable_socks5: false,
+            enable_socks5_udp: false,
+            allow_upstream_proxy: false,
+            dangerously_allow_all_unix_sockets: Some(true),
+            mode: NetworkMode::None,
+            allow_local_binding: Some(true),
+            review_domains: vec!["review.example.com".to_string()],
+            ..NetworkProxyConfig::default()
+        };
+        config.set_allowed_domains(vec!["example.com".into()]);
+        config.set_denied_domains(vec!["blocked.example.com".into()]);
+        config.set_allow_unix_sockets(vec![socket.into()]);
+
+        let remote = RemoteNetworkProxyConfig::from_effective_config(&config)
+            .expect("supported remote config");
+        let wire = serde_json::to_value(&remote).expect("serialize remote config");
+        assert_eq!(
+            serde_json::from_value::<RemoteNetworkProxyConfig>(wire)
+                .expect("deserialize remote config"),
+            remote
+        );
+        let round_trip = remote.clone().into_network_proxy_config();
+
+        assert_eq!(round_trip, config);
+
+        let state = Arc::new(
+            NetworkProxyState::from_remote_launch_config(
+                RemoteNetworkProxyLaunchConfig::new(remote),
+                executor_os,
+            )
+            .unwrap(),
+        );
+        // 策略编辑与载体构造必须保持上线配置的内容不漂移。
+        state.add_allowed_domain("added.example.com").await.unwrap();
+        let proxy = NetworkProxy::builder()
+            .state(state)
+            .managed_by_nova(/*managed_by_nova*/ false)
+            .build()
+            .await
+            .unwrap();
+        config.upsert_domain_permission(
+            "added.example.com".into(),
+            crate::NetworkDomainPermission::Allow,
+            crate::normalize_host,
+        );
+        assert_eq!(
+            proxy
+                .remote_launch_config(DefaultFalse)
+                .await
+                .unwrap()
+                .proxy
+                .into_network_proxy_config(),
+            config
+        );
+    }
+}
+
+#[test]
+fn transparent_tcp_round_trips_and_requires_managed_socks() {
+    let config = NetworkProxyConfig {
         enabled: true,
-        enable_socks5: false,
-        enable_socks5_udp: false,
-        allow_upstream_proxy: false,
-        dangerously_allow_all_unix_sockets: Some(true),
-        mode: NetworkMode::None,
-        allow_local_binding: Some(true),
+        enable_socks5: true,
+        transparent_tcp: true,
+        dangerously_allow_all_unix_sockets: Some(false),
+        allow_local_binding: Some(false),
         ..NetworkProxyConfig::default()
     };
-    config.set_allowed_domains(vec!["example.com".into()]);
-    config.set_denied_domains(vec!["blocked.example.com".into()]);
-    config.set_allow_unix_sockets(vec!["/var/run/example.sock".into()]);
+    let remote = RemoteNetworkProxyConfig::from_effective_config(&config)
+        .expect("supported transparent TCP config");
+    assert!(remote.transparent_tcp);
+    assert_eq!(remote.into_network_proxy_config(), config);
+    crate::build_config_state(config, Default::default(), crate::Platform::Linux)
+        .expect("enabled managed SOCKS supports transparent TCP");
 
-    let remote =
-        RemoteNetworkProxyConfig::from_effective_config(&config).expect("supported remote config");
-    let round_trip = remote.clone().into_network_proxy_config();
-
-    assert_eq!(round_trip, config);
-
-    let state = Arc::new(
-        NetworkProxyState::from_remote_launch_config(RemoteNetworkProxyLaunchConfig::new(remote))
-            .unwrap(),
-    );
-    // 策略编辑与载体构造必须保持上线配置的内容不漂移。
-    state.add_allowed_domain("added.example.com").await.unwrap();
-    let proxy = NetworkProxy::builder()
-        .state(state)
-        .managed_by_nova(/*managed_by_nova*/ false)
-        .build()
-        .await
-        .unwrap();
-    config.upsert_domain_permission(
-        "added.example.com".into(),
-        crate::NetworkDomainPermission::Allow,
-        crate::normalize_host,
-    );
-    assert_eq!(
-        proxy
-            .remote_launch_config(DefaultFalse)
-            .await
-            .unwrap()
-            .proxy
-            .into_network_proxy_config(),
-        config
+    let invalid = NetworkProxyConfig {
+        transparent_tcp: true,
+        ..NetworkProxyConfig::default()
+    };
+    assert!(
+        crate::build_config_state(invalid, Default::default(), crate::Platform::Linux).is_err()
     );
 }
 
@@ -182,13 +222,16 @@ fn launch_config_materializes_audit_and_execution_attribution() {
         conversation_id: Some("conversation-1".to_string()),
         turn_id: Some("turn-1".to_string()),
     };
-    let state = NetworkProxyState::from_remote_launch_config(RemoteNetworkProxyLaunchConfig {
-        proxy,
-        audit_metadata: audit_metadata.clone(),
-        environment_id: Some("remote".to_string()),
-        execution_id: Some("execution-1".to_string()),
-        policy_decision_timeout_ms: None,
-    })
+    let state = NetworkProxyState::from_remote_launch_config(
+        RemoteNetworkProxyLaunchConfig {
+            proxy,
+            audit_metadata: audit_metadata.clone(),
+            environment_id: Some("remote".to_string()),
+            execution_id: Some("execution-1".to_string()),
+            policy_decision_timeout_ms: None,
+        },
+        crate::Platform::native(),
+    )
     .expect("remote launch state");
 
     assert_eq!(state.audit_metadata(), &audit_metadata);

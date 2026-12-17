@@ -10,13 +10,19 @@ use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
 use windows_sys::Win32::System::Pipes::PIPE_READMODE_BYTE;
 use windows_sys::Win32::System::Pipes::PIPE_TYPE_BYTE;
 
-// 对位 codex 9545947c6d：卷回退能建/读文件、能开盘符根，junction 一律拒穿
+// 对位 codex 3d86e43b07：卷回退能建/读文件、能开盘符根，junction 一律拒穿
 #[test]
 fn relative_volume_opens_files_and_rejects_junctions() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let real = std::fs::canonicalize(temp.path())?;
     let open = |path: &Path, access, disposition, options| {
-        volume_fallback::open_relative_to_volume(&mut nt_path(path)?, access, disposition, options)
+        volume_fallback::open_relative_to_volume(
+            &mut nt_path(path)?,
+            access,
+            disposition,
+            options,
+            SHARE_ALL,
+        )
     };
     let existing = real.join("existing.txt");
     std::fs::File::from(open(
@@ -76,7 +82,7 @@ fn relative_volume_opens_files_and_rejects_junctions() -> io::Result<()> {
     Ok(())
 }
 
-// 对位 codex 9545947c6d：卷根名校验只接受 \Device\HarddiskVolume<N>\
+// 对位 codex 3d86e43b07：卷根名校验只接受 \Device\HarddiskVolume<N>\
 #[test]
 fn volume_root_validation_rejects_devices_and_subdirectories() {
     for (path, expected) in [
@@ -137,7 +143,7 @@ fn native_open_rejects_named_pipes_before_connecting() {
     .expect_err("strict native open should reject named pipes");
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(error.to_string(), "path contains a reparse point");
-    // 对位 codex 9545947c6d：被拒的打开不得建立管道客户端连接
+    // 对位 codex 3d86e43b07：被拒的打开不得建立管道客户端连接
     assert_eq!(unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) }, 0);
     assert_eq!(unsafe { GetLastError() }, ERROR_PIPE_LISTENING);
 }

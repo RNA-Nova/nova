@@ -14,10 +14,21 @@ import asyncio
 
 import pytest
 from fake_transport import FakeTransport
-from nova_async import AbortController, AbortedError
-from nova_exec_protocol import EnvironmentInfo, ExecMetadata
-
-from nova_exec_server_client import ConnectionError, ExecutorClient, ProtocolError
+from nova_async import AbortController, AbortedError, await_with_signal
+from nova_exec_protocol import (
+    EnvironmentInfo,
+    ExecEnvPolicy,
+    ExecMetadata,
+    FileSystemSandboxContext,
+    ShellInfo,
+    ShellSnapshotRequest,
+)
+from nova_exec_server_client import (
+    ConnectionError,
+    ExecutorClient,
+    ProcessError,
+    ProtocolError,
+)
 from nova_exec_server_client.process import ProcessManager, _merge_prepend_path_dirs
 
 INIT_OK = {
@@ -40,31 +51,36 @@ async def test_start_metadata_goes_online_camel_case():
     handle = await process.start(
         ["bash", "-c", "true"],
         "/tmp",
-        metadata=ExecMetadata(threadId="t-1", toolCallId="call-9"),
+        metadata=ExecMetadata(
+            threadId="019d25f0-6728-7ce2-908f-c3c187323e5b", toolCallId="call-9"
+        ),
     )
 
     assert handle.process_id == "p-1"
     _, params, _ = transport.requests[0]
-    assert params["metadata"] == {"threadId": "t-1", "toolCallId": "call-9"}
+    assert params["metadata"] == {
+        "threadId": "019d25f0-6728-7ce2-908f-c3c187323e5b",
+        "toolCallId": "call-9",
+    }
 
 
 @pytest.mark.asyncio
 async def test_start_metadata_partial_and_default_omitted():
     """部分字段：None 项不进 metadata 载荷；缺省 None：整个 "metadata" 键省略"""
     process, transport = make_process()
-    await process.start(["true"], "/tmp", metadata=ExecMetadata(threadId="t-2"))
+    await process.start(
+        ["true"],
+        "/tmp",
+        metadata=ExecMetadata(threadId="019d25f0-6728-7ce2-908f-c3c187323e5c"),
+    )
     _, params, _ = transport.requests[0]
-    assert params["metadata"] == {"threadId": "t-2"}
+    assert params["metadata"] == {"threadId": "019d25f0-6728-7ce2-908f-c3c187323e5c"}
 
     process, transport = make_process()
     await process.start(["true"], "/tmp")
     _, params, _ = transport.requests[0]
     assert "metadata" not in params
 
-
-# ---------------------------------------------------------------------------
-# 传输关闭重试臂（对位 Rust Session::read/write 的 is_transport_closed_error 臂）
-# ---------------------------------------------------------------------------
 
 READ_OK = {
     "chunks": [{"seq": 1, "stream": "stdout", "chunk": "aGk="}],
@@ -73,6 +89,200 @@ READ_OK = {
     "exitCode": 0,
     "closed": True,
 }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell_name", "shell_path"),
+    [("bash", "/bin/bash"), ("zsh", "/bin/zsh"), ("sh", "/bin/sh")],
+)
+async def test_prewarm_shell_snapshot_uses_existing_start_and_read(
+    shell_name, shell_path
+):
+    """三种受支持 shell 都以无害 process/start + process/read 组合预热。"""
+    transport = FakeTransport(
+        {
+            "process/start": {"processId": "p-1"},
+            "process/read": READ_OK,
+        }
+    )
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name=shell_name, path=shell_path),
+    )
+
+    await process.prewarm_shell_snapshot(
+        request,
+        "/tmp",
+        env={"HOME": "/tmp/home"},
+        env_policy=ExecEnvPolicy(inherit="all"),
+    )
+
+    start_method, start_params, _ = transport.requests[0]
+    assert start_method == "process/start"
+    assert start_params["argv"] == [shell_path, "-lc", ":"]
+    assert start_params["cwd"] == "/tmp"
+    assert start_params["env"] == {"HOME": "/tmp/home"}
+    assert start_params["envPolicy"]["inherit"] == "all"
+    assert start_params["shellSnapshot"] == {
+        "scopeId": "scope-1",
+        "shell": {"name": shell_name, "path": shell_path},
+    }
+    assert transport.requests[1][0] == "process/read"
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_rejects_nonzero_exit():
+    """预热命令自身失败时把退出码 surfaced 给调用方。"""
+    transport = FakeTransport(
+        {
+            "process/start": {"processId": "p-1"},
+            "process/read": {**READ_OK, "exitCode": 7},
+        }
+    )
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="zsh", path="/bin/zsh"),
+    )
+
+    with pytest.raises(ProcessError, match="prewarm exited with 7"):
+        await process.prewarm_shell_snapshot(request, "/tmp")
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_preserves_sandbox():
+    """预热必须把后续命令使用的同一沙箱上下文传给 executor。"""
+    transport = FakeTransport(
+        {
+            "process/start": {"processId": "p-1"},
+            "process/read": READ_OK,
+        }
+    )
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="bash", path="/bin/bash"),
+    )
+    sandbox = FileSystemSandboxContext.read_only("file:///tmp")
+
+    await process.prewarm_shell_snapshot(request, "/tmp", sandbox=sandbox)
+
+    _, start_params, _ = transport.requests[0]
+    assert start_params["sandbox"] == sandbox.model_dump(
+        by_alias=True, exclude_none=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_propagates_start_failure():
+    """process/start 失败原样上抛，不继续 read，也不伪装成预热成功。"""
+    transport = FakeTransport({"process/start": ProcessError("start failed")})
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="bash", path="/bin/bash"),
+    )
+
+    with pytest.raises(ProcessError, match="start failed"):
+        await process.prewarm_shell_snapshot(request, "/tmp")
+    assert [method for method, _, _ in transport.requests] == ["process/start"]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_honors_preaborted_signal():
+    """预触发取消时不启动任何进程，也不产生线上请求。"""
+    transport = FakeTransport()
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="bash", path="/bin/bash"),
+    )
+    controller = AbortController()
+    controller.abort()
+
+    with pytest.raises(AbortedError):
+        await process.prewarm_shell_snapshot(request, "/tmp", signal=controller.signal)
+    assert transport.requests == []
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_can_repeat_with_distinct_processes():
+    """重复预热各自使用独立 processId，避免同名预热进程互相覆盖。"""
+    transport = FakeTransport(
+        {
+            "process/start": {"processId": "p-1"},
+            "process/read": READ_OK,
+        }
+    )
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="bash", path="/bin/bash"),
+    )
+
+    await process.prewarm_shell_snapshot(request, "/tmp")
+    await process.prewarm_shell_snapshot(request, "/tmp")
+
+    start_params = [
+        params for method, params, _ in transport.requests if method == "process/start"
+    ]
+    assert len(start_params) == 2
+    assert start_params[0]["processId"] != start_params[1]["processId"]
+    assert [method for method, _, _ in transport.requests].count("process/read") == 2
+
+
+class BlockingPrewarmTransport(FakeTransport):
+    """process/read 永久等待，直到调用方 signal 触发。"""
+
+    def __init__(self):
+        super().__init__(
+            {
+                "process/start": {"processId": "p-1"},
+                "process/terminate": {"running": False},
+            }
+        )
+        self.read_started = asyncio.Event()
+        self.release_read = asyncio.Event()
+
+    async def send_request(
+        self, method, params=None, *, channel=None, for_cleanup=False, signal=None
+    ):
+        if method == "process/read":
+            self.requests.append((method, params or {}, channel))
+            self.read_started.set()
+            await await_with_signal(self.release_read.wait(), signal)
+            raise AssertionError("aborted prewarm read must not complete")
+        return await super().send_request(
+            method, params, channel=channel, for_cleanup=for_cleanup, signal=signal
+        )
+
+
+@pytest.mark.asyncio
+async def test_prewarm_shell_snapshot_abort_terminates_child():
+    """预热等待期间取消时，必须终止内部子进程并保留 AbortedError。"""
+    transport = BlockingPrewarmTransport()
+    process = ProcessManager(transport)
+    request = ShellSnapshotRequest(
+        scopeId="scope-1",
+        shell=ShellInfo(name="bash", path="/bin/bash"),
+    )
+    controller = AbortController()
+    pending = asyncio.create_task(
+        process.prewarm_shell_snapshot(request, "/tmp", signal=controller.signal)
+    )
+    await asyncio.wait_for(transport.read_started.wait(), timeout=1)
+
+    controller.abort()
+    with pytest.raises(AbortedError):
+        await pending
+    assert any(method == "process/terminate" for method, _, _ in transport.requests)
+
+
+# ---------------------------------------------------------------------------
+# 传输关闭重试臂（对位 Rust Session::read/write 的 is_transport_closed_error 臂）
+# ---------------------------------------------------------------------------
 
 
 class FlakyReadTransport(FakeTransport):
@@ -435,6 +645,12 @@ def test_prepend_path_dirs_preserves_existing_windows_path_key():
     info = _environment_info("windows", ["file:///C:/nova/bin"])
     merged = _merge_prepend_path_dirs({"Path": "C:\\Windows\\System32"}, info)
     assert merged["Path"] == "C:\\nova\\bin;C:\\Windows\\System32"
+
+
+def test_prepend_path_dirs_windows_missing_path_uses_path_key():
+    info = _environment_info("windows", ["file:///C:/nova/bin"])
+    merged = _merge_prepend_path_dirs({"OTHER": "value"}, info)
+    assert merged == {"OTHER": "value", "Path": "C:\\nova\\bin"}
 
 
 @pytest.mark.asyncio

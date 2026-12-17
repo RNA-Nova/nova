@@ -25,7 +25,7 @@ async fn unnamed_snapshot_preserves_stdin_and_closes_read_only_carrier(
     #[cfg(target_os = "linux")]
     assert!(
         std::fs::read_link(format!("/proc/self/fd/{fd}"))?
-            .starts_with(nova_exec_server_sandboxing::shared_daemon_socket_directory()?),
+            .starts_with(nova_exec_server_uds::shared_daemon_socket_directory()?),
         "the transport must be protected even before it is unlinked"
     );
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };

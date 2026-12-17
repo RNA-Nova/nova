@@ -1,3 +1,4 @@
+pub(crate) mod admission;
 pub(crate) mod executor_stream;
 mod harness;
 pub(crate) mod message_framing;

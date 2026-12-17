@@ -159,6 +159,7 @@ fn test_provider(behavior: ShutdownBehavior) -> TestProvider {
             tracer_provider: Some(tracer_provider),
             tracer: None,
             metrics: None,
+            headers_helper: None,
             shutdown_started: AtomicBool::default(),
             shutdown_worker: None,
         },

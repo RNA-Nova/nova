@@ -85,6 +85,8 @@ fn rejected_opt_out_preserves_recording_and_accepted_opt_out_survives_shutdown()
     let _guard = GLOBAL_TEST_LOCK.lock().unwrap();
     let metrics = install();
     let mut settings = OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "test".to_string(),
         service_version: "1".to_string(),

@@ -1,10 +1,9 @@
 //! Seatbelt keeps deny globs as native patterns; no snapshot scan is needed.
-//! （对位 codex b5c37c35fd `sandbox_integrity/seatbelt.rs`）
 
 use super::dependencies::Dependency;
-use super::dependencies::nova_executable;
+use super::dependencies::IntegrityCommand;
+use super::dependencies::executor_executable;
 use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy;
-use nova_exec_server_sandboxing::SandboxExecRequest;
 use nova_exec_server_sandboxing::SandboxType;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use std::io;
@@ -14,12 +13,12 @@ pub(super) const SANDBOX_TYPE: SandboxType = SandboxType::MacosSeatbelt;
 pub(super) const NAME: &str = "seatbelt";
 
 pub(super) fn critical_dependencies(
-    _request: &SandboxExecRequest,
+    _request: &IntegrityCommand,
     _policy: &FileSystemSandboxPolicy,
     _cwd: &AbsolutePathBuf,
 ) -> io::Result<Vec<Dependency>> {
     Ok(vec![
-        nova_executable(),
+        executor_executable(),
         (
             "seatbelt",
             Ok(PathBuf::from(
@@ -30,7 +29,7 @@ pub(super) fn critical_dependencies(
 }
 
 pub(super) fn prepare_policy(
-    _request: &SandboxExecRequest,
+    _request: &IntegrityCommand,
     policy: FileSystemSandboxPolicy,
     _cwd: &AbsolutePathBuf,
 ) -> io::Result<FileSystemSandboxPolicy> {

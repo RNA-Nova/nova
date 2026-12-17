@@ -1,38 +1,33 @@
+use self::launch::PreparedLaunchPolicy;
+use self::launch::SandboxOperation;
+use self::launch::WrappedSandboxCommand;
+use crate::LinuxSandboxPidNamespace;
+#[cfg(windows)]
+use crate::WindowsSandboxFilesystemOverrides;
+#[cfg(windows)]
+use crate::WindowsSandboxProxySettingsMode;
 #[cfg(target_os = "linux")]
 use crate::bwrap::WSL1_BWRAP_WARNING;
-#[cfg(target_os = "linux")]
-use crate::bwrap::is_wsl1;
-use crate::landlock::NOVA_EXEC_SERVER_LINUX_SANDBOX_ARG0;
-use crate::landlock::create_linux_sandbox_command_args_for_permission_profile;
-use crate::linux_pid_namespace::LinuxSandboxPidNamespace;
 use crate::policy_transforms::effective_permission_profile;
 use crate::policy_transforms::should_require_platform_sandbox;
-#[cfg(target_os = "windows")]
-use crate::resolve_windows_elevated_filesystem_overrides;
-#[cfg(target_os = "windows")]
-use crate::resolve_windows_restricted_token_filesystem_overrides;
-#[cfg(target_os = "macos")]
-use crate::seatbelt::MacosSeatbeltProfile;
-#[cfg(target_os = "windows")]
-use crate::windows_sandbox_uses_elevated_backend;
 use nova_exec_server_network_proxy::ManagedNetworkSandboxContext;
 use nova_exec_server_network_proxy::NetworkProxy;
 use nova_exec_server_protocol_core::config_types::WindowsSandboxLevel;
 use nova_exec_server_protocol_core::models::AdditionalPermissionProfile;
 use nova_exec_server_protocol_core::models::PermissionProfile;
-use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy;
-use nova_exec_server_protocol_core::permissions::NetworkSandboxPolicy;
-use nova_exec_server_protocol_core::protocol::SandboxPolicy;
-// 对位 codex 622e9e3696：SandboxOverride 随行执行请求（观测用途，不改沙箱命令）
 use nova_exec_server_protocol_core::sandbox::SandboxOverride;
+pub use nova_exec_server_protocol_core::sandbox::SandboxType;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use nova_exec_server_utils_path_uri::PathUri;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
-// 对位 codex 39f4277087：wrapper setup env allowlist（含 SYSTEMROOT 条目）。
+#[path = "launch.rs"]
+pub(super) mod launch;
+
 #[cfg(target_os = "windows")]
 const WINDOWS_SANDBOX_WRAPPER_SETUP_ENV_ALLOWLIST: &[&str] = &[
     "USERNAME",
@@ -40,28 +35,6 @@ const WINDOWS_SANDBOX_WRAPPER_SETUP_ENV_ALLOWLIST: &[&str] = &[
     // ShellExecuteExW needs SystemRoot to elevate the setup helper.
     "SYSTEMROOT",
 ];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SandboxType {
-    None,
-    MacosSeatbelt,
-    LinuxSeccomp,
-    WindowsRestrictedToken,
-    /// MXC 是独立的 Windows 沙箱实现而非受限令牌层级（对位 codex 同名变体）。
-    WindowsMxc,
-}
-
-impl SandboxType {
-    pub fn as_metric_tag(self) -> &'static str {
-        match self {
-            SandboxType::None => "none",
-            SandboxType::MacosSeatbelt => "seatbelt",
-            SandboxType::LinuxSeccomp => "seccomp",
-            SandboxType::WindowsRestrictedToken => "windows_sandbox",
-            SandboxType::WindowsMxc => "windows_mxc",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SandboxablePreference {
@@ -117,26 +90,89 @@ pub struct SandboxCommand {
     pub additional_permissions: Option<AdditionalPermissionProfile>,
 }
 
-/// A host-native launch request produced after [`SandboxManager::transform`] validates URI inputs.
+/// A host-native launch request produced after the sandbox manager validates URI inputs.
 /// Build this only at the execution boundary: in exec-server, or in its logical equivalent within
 /// app-server. Orchestration and transport code should retain [`PathUri`] values and defer
 /// conversion to native paths until this request is created.
-// 对位 codex c2eb1f42a0：Clone 供完整性 runner 把请求搬进阻塞线程
 #[derive(Clone, Debug)]
 pub struct SandboxExecRequest {
     /// Controller-selected override, retained for observations without altering the sandbox command.
-    /// （对位 codex 622e9e3696）
     pub sandbox_override: SandboxOverride,
     pub command: Vec<String>,
+    /// Exact host executable when its native path cannot be represented in `command`.
+    pub native_program: Option<OsString>,
     pub cwd: PathUri,
     pub sandbox_policy_cwd: PathUri,
     pub env: HashMap<String, String>,
     pub network: Option<NetworkProxy>,
     pub network_environment_id: Option<String>,
     pub sandbox: SandboxType,
+    // TODO(anp): Reconcile these backend copies with the supplied sandbox context
+    // (TurnEnvironment::sandbox_context for turns), preserving this launch snapshot.
     pub windows_sandbox_level: WindowsSandboxLevel,
     pub permission_profile: PermissionProfile,
     pub arg0: Option<String>,
+}
+
+impl SandboxExecRequest {
+    /// Borrow the executable and arguments to pass to a host process launcher.
+    pub fn program_and_args(&self) -> Option<(&OsStr, &[String])> {
+        let (program, args) = self.command.split_first()?;
+        Some((
+            self.native_program
+                .as_deref()
+                .unwrap_or_else(|| OsStr::new(program)),
+            args,
+        ))
+    }
+}
+
+/// A backend chosen by the caller, or a sandbox selected from policy on the execution host.
+#[derive(Clone, Copy, Debug)]
+pub enum SandboxSelection {
+    /// Use the selected backend, including an explicitly native launch.
+    Explicit(SandboxType),
+    Platform {
+        preference: SandboxablePreference,
+        windows_sandbox: SandboxType,
+    },
+}
+
+/// Network enforcement for one launch. A proxy may be required without a live proxy
+/// on this host. The command carries any already-prepared route.
+#[derive(Default)]
+pub struct SandboxNetwork<'a> {
+    enforce_managed_network: bool,
+    /// The caller keeps the proxy listeners alive while the child uses them.
+    proxy: Option<&'a NetworkProxy>,
+    environment_id: Option<&'a str>,
+}
+
+impl<'a> SandboxNetwork<'a> {
+    pub fn new(
+        enforce_managed_network: bool,
+        proxy: Option<&'a NetworkProxy>,
+        environment_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            enforce_managed_network,
+            proxy,
+            environment_id,
+        }
+    }
+}
+
+/// Executables supplied by the host. Only executor-provisioned helpers can receive runtime read access.
+#[derive(Clone, Copy)]
+pub enum SandboxExecutables<'a> {
+    /// A caller supplies its backend launcher and needs no additional executable grants.
+    Launcher(Option<&'a Path>),
+    /// Paths from executor startup and the optional argv[0] used by its command helper.
+    Executor {
+        codex: &'a AbsolutePathBuf,
+        linux_sandbox: Option<&'a AbsolutePathBuf>,
+        arg0: Option<&'a str>,
+    },
 }
 
 /// Bundled arguments for sandbox transformation.
@@ -145,71 +181,48 @@ pub struct SandboxExecRequest {
 pub struct SandboxTransformRequest<'a> {
     pub command: SandboxCommand,
     pub permissions: &'a PermissionProfile,
-    pub sandbox: SandboxType,
-    pub enforce_managed_network: bool,
-    pub environment_id: Option<&'a str>,
-    // TODO(nova): Evaluate switching this to Option<Arc<NetworkProxy>>
-    // to make shared ownership explicit across runtime/sandbox plumbing.
-    pub network: Option<&'a NetworkProxy>,
+    /// Bind symbolic workspace rules to these executor roots. `None` means they are already resolved.
+    pub workspace_roots: Option<&'a [PathUri]>,
+    pub selection: SandboxSelection,
+    pub network: SandboxNetwork<'a>,
     pub sandbox_policy_cwd: &'a PathUri,
-    pub sandbox_exe: Option<&'a Path>,
+    pub executables: SandboxExecutables<'a>,
+    // TODO(anp): Reconcile these backend inputs with the supplied sandbox context
+    // (TurnEnvironment::sandbox_context for turns) so selection shares its authority.
     pub use_legacy_landlock: bool,
     pub windows_sandbox_level: WindowsSandboxLevel,
 }
 
-/// Bundled arguments for a sandbox transformation whose result will be spawned
-/// directly from argv.
-///
-/// Direct-spawn callers will not run a later platform-specific launcher, so the
-/// returned command must encode any sandbox wrapper it needs.
-pub struct SandboxDirectSpawnTransformRequest<'a> {
-    pub transform: SandboxTransformRequest<'a>,
-    pub workspace_roots: &'a [AbsolutePathBuf],
-    pub windows_sandbox_proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
-}
-
-// TODO(nova): Revisit this preparation type once this module's PathUri migration is complete.
-struct PendingSandboxedExecRequest {
-    native_command_cwd: AbsolutePathBuf,
-    native_sandbox_policy_cwd: AbsolutePathBuf,
-    effective_permission_profile: PermissionProfile,
-}
-
-impl PendingSandboxedExecRequest {
-    fn new(
-        command_cwd: &PathUri,
-        sandbox_policy_cwd: &PathUri,
-        effective_permission_profile: PermissionProfile,
-        managed_mitm_ca_trust_bundle_path: Option<&AbsolutePathBuf>,
-    ) -> Result<Self, SandboxTransformError> {
-        // TODO(nova): Move PathUri conversion into the platform sandbox implementations.
-        let native_command_cwd = command_cwd.to_abs_path().map_err(|source| {
-            SandboxTransformError::InvalidCommandCwd {
-                cwd: command_cwd.clone(),
+fn prepare_native_sandbox(
+    exec: &mut SandboxExecRequest,
+    trust_bundle: Option<&AbsolutePathBuf>,
+) -> Result<(AbsolutePathBuf, AbsolutePathBuf), SandboxTransformError> {
+    let cwd =
+        exec.cwd
+            .to_abs_path()
+            .map_err(|source| SandboxTransformError::InvalidCommandCwd {
+                cwd: exec.cwd.clone(),
                 source,
-            }
-        })?;
-        let native_sandbox_policy_cwd = sandbox_policy_cwd.to_abs_path().map_err(|source| {
-            SandboxTransformError::InvalidSandboxPolicyCwd {
-                cwd: sandbox_policy_cwd.clone(),
-                source,
-            }
-        })?;
-        let effective_permission_profile = with_managed_mitm_ca_readable_root(
-            effective_permission_profile,
-            managed_mitm_ca_trust_bundle_path,
-            native_sandbox_policy_cwd.as_path(),
+            })?;
+    let policy_cwd = exec.sandbox_policy_cwd.to_abs_path().map_err(|source| {
+        SandboxTransformError::InvalidSandboxPolicyCwd {
+            cwd: exec.sandbox_policy_cwd.clone(),
+            source,
+        }
+    })?;
+    if let Some(trust_bundle) = trust_bundle {
+        exec.permission_profile = with_managed_mitm_ca_readable_root(
+            std::mem::take(&mut exec.permission_profile),
+            Some(trust_bundle),
+            &policy_cwd,
         );
-        Ok(Self {
-            native_command_cwd,
-            native_sandbox_policy_cwd,
-            effective_permission_profile,
-        })
     }
+    Ok((cwd, policy_cwd))
 }
 
 #[derive(Debug)]
 pub enum SandboxTransformError {
+    InvalidPolicy(io::Error),
     InvalidCommandCwd {
         cwd: PathUri,
         source: io::Error,
@@ -219,6 +232,7 @@ pub enum SandboxTransformError {
         source: io::Error,
     },
     MissingLinuxSandboxExecutable,
+    SandboxUnavailable,
     WindowsMxcPreparation(String),
     EnvironmentNetworkProxy(String),
     #[cfg(target_os = "macos")]
@@ -234,6 +248,7 @@ pub enum SandboxTransformError {
 impl std::fmt::Display for SandboxTransformError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidPolicy(err) => err.fmt(f),
             Self::InvalidCommandCwd { cwd, source } => {
                 write!(
                     f,
@@ -244,6 +259,9 @@ impl std::fmt::Display for SandboxTransformError {
                 f,
                 "sandbox policy cwd URI `{cwd}` is not valid on this host: {source}"
             ),
+            Self::SandboxUnavailable => {
+                write!(f, "sandbox intent cannot be enforced on this executor")
+            }
             Self::MissingLinuxSandboxExecutable => {
                 write!(f, "missing nova-linux-sandbox executable path")
             }
@@ -263,7 +281,7 @@ impl std::fmt::Display for SandboxTransformError {
             Self::SeatbeltUnavailable => write!(f, "seatbelt sandbox is only available on macOS"),
             #[cfg(target_os = "windows")]
             Self::WindowsSandboxPreparation(err) => {
-                write!(f, "failed to prepare windows sandbox wrapper: {err}")
+                write!(f, "failed to prepare Windows sandbox: {err}")
             }
         }
     }
@@ -272,9 +290,10 @@ impl std::fmt::Display for SandboxTransformError {
 impl std::error::Error for SandboxTransformError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::InvalidPolicy(source) => Some(source),
             Self::InvalidCommandCwd { source, .. }
             | Self::InvalidSandboxPolicyCwd { source, .. } => Some(source),
-            Self::MissingLinuxSandboxExecutable => None,
+            Self::MissingLinuxSandboxExecutable | Self::SandboxUnavailable => None,
             Self::WindowsMxcPreparation(_) => None,
             Self::EnvironmentNetworkProxy(_) => None,
             #[cfg(target_os = "macos")]
@@ -289,13 +308,23 @@ impl std::error::Error for SandboxTransformError {
     }
 }
 
+/// Translate the bound policy into platform arguments or a native Windows session.
+pub(super) trait SandboxBackend {
+    fn prepare(
+        &mut self,
+        exec: &mut SandboxExecRequest,
+        cwd: &AbsolutePathBuf,
+        policy_cwd: &AbsolutePathBuf,
+    ) -> Result<(), SandboxTransformError>;
+}
+
 #[derive(Clone, Default)]
 pub struct SandboxManager {
-    // 对位 codex 39f4277087：Linux PID 命名空间策略（Default 自动为 Isolate）
+    #[cfg(windows)]
+    windows_token_session: Option<WindowsSandboxProxySettingsMode>,
     linux_sandbox_pid_namespace: LinuxSandboxPidNamespace,
-    #[cfg(target_os = "macos")]
-    seatbelt_profile: MacosSeatbeltProfile,
-    // 对位 codex d13aeb77ea：NOVA_HOME symlink opt-out（配置源未接入，恒 None）
+    linux_sandbox_transparent_tcp: bool,
+    operation: SandboxOperation,
     #[cfg(target_os = "macos")]
     allowed_symlinked_nova_home: Option<AbsolutePathBuf>,
 }
@@ -308,24 +337,50 @@ impl SandboxManager {
     /// Creates a manager that applies the narrower runtime profile required by filesystem helpers.
     pub fn for_file_system_helpers() -> Self {
         Self {
-            linux_sandbox_pid_namespace: LinuxSandboxPidNamespace::default(),
-            #[cfg(target_os = "macos")]
-            seatbelt_profile: MacosSeatbeltProfile::FileSystemHelper,
-            #[cfg(target_os = "macos")]
-            allowed_symlinked_nova_home: None,
+            operation: SandboxOperation::FileSystemHelper,
+            ..Self::default()
         }
     }
 
+    /// Prepare commands that inherit the controlling terminal. On macOS this also
+    /// grants access to the named Unix sockets and denies terminal input injection.
+    pub fn for_inherited_terminal(allow_unix_sockets: &[AbsolutePathBuf]) -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let _ = allow_unix_sockets;
+        Self {
+            #[cfg(target_os = "macos")]
+            operation: SandboxOperation::InheritedTerminal {
+                allow_unix_sockets: allow_unix_sockets.to_vec(),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Prepare the Windows token session for `WrappedSandboxCommand::spawn`.
+    /// By default the caller supplies its own token launcher.
+    #[cfg(windows)]
+    pub fn with_windows_token_session(
+        mut self,
+        proxy_settings: WindowsSandboxProxySettingsMode,
+    ) -> Self {
+        self.windows_token_session = Some(proxy_settings);
+        self
+    }
+
     /// Applies a trusted executor startup policy, never a command or repository setting.
-    /// （对位 codex 39f4277087）
     pub fn with_linux_sandbox_pid_namespace(mut self, mode: LinuxSandboxPidNamespace) -> Self {
         self.linux_sandbox_pid_namespace = mode;
         self
     }
 
+    /// Route managed Linux command traffic through the transparent TCP adapter.
+    pub fn with_linux_sandbox_transparent_tcp(mut self, enabled: bool) -> Self {
+        self.linux_sandbox_transparent_tcp = enabled;
+        self
+    }
+
     /// Allows otherwise-authorized writable roots beneath the opted-in user home
     /// to follow symlinks, including targets outside that home.
-    /// （对位 codex d13aeb77ea）
     #[cfg(target_os = "macos")]
     pub fn with_allowed_symlinked_nova_home(
         mut self,
@@ -377,289 +432,262 @@ impl SandboxManager {
         }
     }
 
+    /// Prepare filesystem and network enforcement for a command on the execution host.
     pub fn transform(
         &self,
         request: SandboxTransformRequest<'_>,
-    ) -> Result<SandboxExecRequest, SandboxTransformError> {
-        let SandboxTransformRequest {
-            mut command,
-            permissions,
-            sandbox,
-            enforce_managed_network,
-            environment_id,
-            network,
-            sandbox_policy_cwd,
-            sandbox_exe,
-            use_legacy_landlock,
-            windows_sandbox_level,
-        } = request;
-        #[cfg(target_os = "macos")]
-        let managed_network = command.managed_network.as_ref();
-        let additional_permissions = command.additional_permissions.take();
-        let managed_mitm_ca_trust_bundle_path =
-            network.and_then(NetworkProxy::managed_mitm_ca_trust_bundle_path);
-        let base_effective_permission_profile =
-            effective_permission_profile(permissions, additional_permissions.as_ref());
-        let pending_sandboxed_request = PendingSandboxedExecRequest::new(
-            &command.cwd,
-            sandbox_policy_cwd,
-            base_effective_permission_profile.clone(),
-            managed_mitm_ca_trust_bundle_path.as_ref(),
-        );
-        let mut argv = Vec::with_capacity(1 + command.args.len());
-        argv.push(command.program);
-        argv.extend(command.args.into_iter().map(OsString::from));
-
-        let (argv, arg0_override, pending_sandboxed_request) = match sandbox {
-            SandboxType::None => (os_argv_to_strings(argv), None, None),
-            #[cfg(target_os = "macos")]
-            SandboxType::MacosSeatbelt => {
-                use crate::seatbelt::CreateSeatbeltCommandArgsParams;
-                use crate::seatbelt::MACOS_PATH_TO_SEATBELT_EXECUTABLE;
-                use crate::seatbelt::SeatbeltPreparationError;
-                use crate::seatbelt::create_seatbelt_command_args_with_profile;
-
-                let pending = pending_sandboxed_request?;
-                let (file_system_sandbox_policy, network_sandbox_policy) = pending
-                    .effective_permission_profile
-                    .to_runtime_permissions();
-                let mut args = create_seatbelt_command_args_with_profile(
-                    CreateSeatbeltCommandArgsParams {
-                        command: os_argv_to_strings(argv),
-                        file_system_sandbox_policy: &file_system_sandbox_policy,
-                        network_sandbox_policy,
-                        sandbox_policy_cwd: pending.native_sandbox_policy_cwd.as_path(),
-                        enforce_managed_network,
-                        managed_network,
-                        environment_id,
-                        network,
-                        extra_allow_unix_sockets: &[],
-                    },
-                    self.seatbelt_profile,
-                    self.allowed_symlinked_nova_home.as_ref(),
-                )
-                .map_err(|err| match err {
-                    SeatbeltPreparationError::FileSystem(message) => {
-                        SandboxTransformError::SeatbeltPreparation(message)
-                    }
-                    SeatbeltPreparationError::EnvironmentNetworkProxy(message) => {
-                        SandboxTransformError::EnvironmentNetworkProxy(message)
-                    }
-                })?;
-                let mut full_command = Vec::with_capacity(1 + args.len());
-                full_command.push(MACOS_PATH_TO_SEATBELT_EXECUTABLE.to_string());
-                full_command.append(&mut args);
-                (full_command, None, Some(pending))
+    ) -> Result<WrappedSandboxCommand, SandboxTransformError> {
+        let mut runtime_readable_paths = Vec::new();
+        if let SandboxExecutables::Executor {
+            codex,
+            linux_sandbox,
+            arg0,
+        } = request.executables
+        {
+            if matches!(self.operation, SandboxOperation::FileSystemHelper) {
+                if !request.use_legacy_landlock {
+                    runtime_readable_paths.push(codex.clone());
+                    runtime_readable_paths
+                        .extend(linux_sandbox.filter(|path| *path != codex).cloned());
+                }
+            } else {
+                if cfg!(target_os = "linux") || (cfg!(unix) && arg0.is_some()) {
+                    runtime_readable_paths.push(codex.clone());
+                }
+                if cfg!(target_os = "linux") {
+                    runtime_readable_paths.extend(linux_sandbox.cloned());
+                }
+                if request.command.managed_network.is_some() {
+                    runtime_readable_paths.extend(
+                        nova_exec_server_network_proxy::managed_mitm_ca_from_env(
+                            &request.command.env,
+                        ),
+                    );
+                }
             }
+        }
+        let mut command = request.command;
+        let SandboxNetwork {
+            enforce_managed_network,
+            proxy: network,
+            environment_id,
+        } = request.network;
+        let is_file_system_helper = matches!(self.operation, SandboxOperation::FileSystemHelper);
+        if is_file_system_helper
+            && (network.is_some() || enforce_managed_network || command.managed_network.is_some())
+        {
+            return Err(SandboxTransformError::InvalidPolicy(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "filesystem helpers cannot use managed networking",
+            )));
+        }
+        let permissions = effective_permission_profile(
+            request.permissions,
+            command.additional_permissions.as_ref(),
+        );
+        let policy = PreparedLaunchPolicy::resolve(
+            permissions,
+            request.sandbox_policy_cwd,
+            request.workspace_roots,
+            &runtime_readable_paths,
+            &self.operation,
+        )
+        .map_err(SandboxTransformError::InvalidPolicy)?;
+        let backend = match request.selection {
+            SandboxSelection::Explicit(sandbox) => sandbox,
+            SandboxSelection::Platform {
+                preference,
+                windows_sandbox,
+            } => {
+                let sandbox = self.select_initial(
+                    request.permissions,
+                    preference,
+                    windows_sandbox,
+                    enforce_managed_network,
+                );
+                if preference == SandboxablePreference::Require && sandbox == SandboxType::None {
+                    return Err(SandboxTransformError::SandboxUnavailable);
+                }
+                sandbox
+            }
+        };
+        if is_file_system_helper && backend == SandboxType::None {
+            return Err(SandboxTransformError::SandboxUnavailable);
+        }
+        #[cfg(windows)]
+        if backend == SandboxType::WindowsRestrictedToken
+            && enforce_managed_network
+            && request.windows_sandbox_level != WindowsSandboxLevel::Elevated
+        {
+            return Err(SandboxTransformError::WindowsSandboxPreparation(
+                "managed networking requires the elevated Windows sandbox backend".into(),
+            ));
+        }
+        let sandbox_exe = match request.executables {
+            SandboxExecutables::Launcher(path) => path,
+            SandboxExecutables::Executor { codex, .. } if cfg!(windows) => Some(codex.as_path()),
+            SandboxExecutables::Executor { linux_sandbox, .. } => {
+                linux_sandbox.map(AbsolutePathBuf::as_path)
+            }
+        };
+        let native_program = match backend {
+            SandboxType::None => Some(command.program.as_os_str()),
+            SandboxType::LinuxSeccomp | SandboxType::WindowsMxc => sandbox_exe.map(Path::as_os_str),
+            #[cfg(windows)]
+            SandboxType::WindowsRestrictedToken if is_file_system_helper => {
+                sandbox_exe.map(Path::as_os_str)
+            }
+            SandboxType::MacosSeatbelt | SandboxType::WindowsRestrictedToken => None,
+        }
+        .filter(|path| path.to_str().is_none())
+        .map(OsStr::to_owned);
+        let inner_arg_count = 1 + command.args.len();
+        let managed_network = match (command.managed_network, network) {
+            // A caller-prepared route already includes shell-specific credential handling.
+            (None, Some(proxy)) => {
+                let prepared = proxy
+                    .prepare_for_optional_environment(command.env, environment_id)
+                    .map_err(|err| {
+                        SandboxTransformError::EnvironmentNetworkProxy(err.to_string())
+                    })?;
+                command.env = prepared.env;
+                Some(prepared.sandbox_context)
+            }
+            (route, _) => route,
+        };
+        let wrapped = |request, windows_session| WrappedSandboxCommand {
+            request,
+            windows_session,
+            inner_arg_count,
+        };
+        let managed_network = managed_network
+            .filter(|_| enforce_managed_network || backend == SandboxType::MacosSeatbelt);
+        let mut argv = Vec::with_capacity(1 + command.args.len());
+        argv.push(command.program.to_string_lossy().into_owned());
+        argv.extend(command.args);
+        let mut exec = SandboxExecRequest {
+            sandbox_override: SandboxOverride::NoOverride,
+            command: argv,
+            native_program,
+            cwd: command.cwd,
+            sandbox_policy_cwd: request.sandbox_policy_cwd.clone(),
+            env: command.env,
+            network: network.cloned(),
+            network_environment_id: environment_id.map(str::to_owned),
+            sandbox: backend,
+            windows_sandbox_level: request.windows_sandbox_level,
+            permission_profile: policy.permissions,
+            arg0: None,
+        };
+        if backend == SandboxType::None {
+            return Ok(wrapped(exec, None));
+        }
+        let managed_mitm_ca_trust_bundle_path = match request.executables {
+            SandboxExecutables::Executor { .. } => None,
+            SandboxExecutables::Launcher(_) => network
+                .and_then(NetworkProxy::managed_mitm_ca_trust_bundle_path)
+                .filter(|path| {
+                    path.to_str().is_some_and(
+                        nova_exec_server_network_proxy::is_managed_mitm_ca_trust_bundle_path,
+                    )
+                }),
+        };
+        #[cfg(windows)]
+        let mut session = None;
+        #[cfg(not(windows))]
+        let session = None;
+        let platform: &mut dyn SandboxBackend = match backend {
+            SandboxType::None => unreachable!("native launch returned above"),
+            SandboxType::LinuxSeccomp => &mut crate::linux::Linux {
+                pid_namespace: self.linux_sandbox_pid_namespace,
+                transparent_tcp: self.linux_sandbox_transparent_tcp,
+                sandbox_exe,
+                use_legacy_landlock: request.use_legacy_landlock,
+                route: enforce_managed_network.then(|| managed_network.unwrap_or_default()),
+            },
+            #[cfg(target_os = "macos")]
+            SandboxType::MacosSeatbelt => &mut crate::seatbelt::Seatbelt {
+                operation: &self.operation,
+                allowed_symlinked_nova_home: self.allowed_symlinked_nova_home.as_ref(),
+                enforce_managed_network,
+                route: managed_network.as_ref(),
+            },
             #[cfg(not(target_os = "macos"))]
             SandboxType::MacosSeatbelt => return Err(SandboxTransformError::SeatbeltUnavailable),
-            SandboxType::LinuxSeccomp => {
-                let pending = pending_sandboxed_request?;
-                let exe =
-                    sandbox_exe.ok_or(SandboxTransformError::MissingLinuxSandboxExecutable)?;
-                // 托管网络要求下：调用方未带上下文而现场代理可用时，就地准备
-                // env 与沙箱上下文（对位 codex 99914f4950；exec-server 路径已在
-                // process_sandbox 提前备好，此分支兜底直连调用方）。
-                if enforce_managed_network
-                    && command.managed_network.is_none()
-                    && let Some(network) = network
-                {
-                    let prepared = network
-                        .prepare_for_optional_environment(
-                            std::mem::take(&mut command.env),
-                            environment_id,
-                        )
-                        .map_err(|err| {
-                            SandboxTransformError::EnvironmentNetworkProxy(err.to_string())
-                        })?;
-                    command.env = prepared.env;
-                    command.managed_network = Some(prepared.sandbox_context);
-                }
-                let managed_network =
-                    enforce_managed_network.then(|| command.managed_network.unwrap_or_default());
-                #[cfg(target_os = "linux")]
-                ensure_linux_bubblewrap_is_supported(
-                    &pending
-                        .effective_permission_profile
-                        .file_system_sandbox_policy(),
-                    use_legacy_landlock,
-                    managed_network.is_some(),
-                    is_wsl1(),
-                )?;
-                let mut args = create_linux_sandbox_command_args_for_permission_profile(
-                    os_argv_to_strings(argv),
-                    pending.native_command_cwd.as_path(),
-                    &pending.effective_permission_profile,
-                    pending.native_sandbox_policy_cwd.as_path(),
-                    use_legacy_landlock,
-                    managed_network.as_ref(),
-                );
-                // Keep default invocations compatible with older helpers. Only the
-                // startup opt-in requires a helper that understands PID inheritance.
-                // （对位 codex 39f4277087：默认调用不带旗标，保持旧 helper 兼容）
-                if self.linux_sandbox_pid_namespace == LinuxSandboxPidNamespace::Inherit {
-                    args.insert(0, "--inherit-pid-namespace".to_string());
-                }
-                let mut full_command = Vec::with_capacity(1 + args.len());
-                full_command.push(os_string_to_command_component(exe.as_os_str().to_owned()));
-                full_command.append(&mut args);
-                (
-                    full_command,
-                    Some(linux_sandbox_arg0_override(exe)),
-                    Some(pending),
-                )
-            }
-            #[cfg(target_os = "windows")]
-            SandboxType::WindowsRestrictedToken => {
-                if enforce_managed_network && windows_sandbox_level != WindowsSandboxLevel::Elevated
-                {
-                    return Err(SandboxTransformError::WindowsSandboxPreparation(
-                        "managed networking requires the elevated Windows sandbox backend"
-                            .to_string(),
-                    ));
-                }
-                (
-                    os_argv_to_strings(argv),
-                    None,
-                    Some(pending_sandboxed_request?),
-                )
-            }
-            #[cfg(not(target_os = "windows"))]
-            SandboxType::WindowsRestrictedToken => (
-                os_argv_to_strings(argv),
-                None,
-                Some(pending_sandboxed_request?),
-            ),
-            // 对位 codex c379459bba：经 executor 自身 exe + MXC launcher 参数
-            // 包装 argv（helper 侧即 windows_mxc::run_main 入口）。
             SandboxType::WindowsMxc => {
                 if !nova_exec_server_mxc_sandbox::is_available() {
                     return Err(SandboxTransformError::WindowsMxcPreparation(
-                        "native MXC is unavailable on this executor".to_string(),
+                        "native MXC is unavailable on this executor".into(),
                     ));
                 }
-                if enforce_managed_network && command.managed_network.is_none() {
-                    let network = network.ok_or_else(|| {
-                        SandboxTransformError::WindowsMxcPreparation(
-                            "managed networking requires an executor-local proxy".to_string(),
-                        )
-                    })?;
-                    let prepared = network
-                        .prepare_for_optional_environment(
-                            std::mem::take(&mut command.env),
-                            environment_id,
-                        )
-                        .map_err(|err| {
-                            SandboxTransformError::EnvironmentNetworkProxy(err.to_string())
-                        })?;
-                    command.env = prepared.env;
-                    command.managed_network = Some(prepared.sandbox_context);
+                if enforce_managed_network && managed_network.is_none() {
+                    return Err(SandboxTransformError::WindowsMxcPreparation(
+                        "managed networking requires an executor-local proxy".into(),
+                    ));
                 }
-                let managed_network = command.managed_network.filter(|_| enforce_managed_network);
-                let pending = pending_sandboxed_request?;
-                let exe = sandbox_exe.ok_or_else(|| {
-                    SandboxTransformError::WindowsMxcPreparation(
-                        "missing nova executable path".to_string(),
-                    )
-                })?;
-                let mut full_command =
-                    vec![os_string_to_command_component(exe.as_os_str().to_owned())];
-                full_command.extend(
-                    nova_exec_server_mxc_sandbox::create_command_args(
-                        nova_exec_server_mxc_sandbox::CreateMxcCommandArgsParams {
-                            command: os_argv_to_strings(argv),
-                            permission_profile: &pending.effective_permission_profile,
-                            sandbox_policy_cwd: pending.native_sandbox_policy_cwd.as_path(),
-                            managed_network: managed_network.as_ref(),
-                            env: &mut command.env,
-                        },
-                    )
-                    .map_err(|err| SandboxTransformError::WindowsMxcPreparation(err.to_string()))?,
-                );
-                (full_command, None, Some(pending))
+                &mut crate::windows_mxc::Mxc {
+                    sandbox_exe,
+                    route: managed_network.as_ref(),
+                }
             }
+            #[cfg(not(windows))]
+            SandboxType::WindowsRestrictedToken => {
+                prepare_native_sandbox(&mut exec, managed_mitm_ca_trust_bundle_path.as_ref())?;
+                if is_file_system_helper {
+                    return Err(SandboxTransformError::SandboxUnavailable);
+                }
+                return Ok(wrapped(exec, None));
+            }
+            #[cfg(windows)]
+            SandboxType::WindowsRestrictedToken => &mut crate::windows::WindowsToken {
+                proxy_settings: self.windows_token_session,
+                file_system_helper: is_file_system_helper,
+                sandbox_exe,
+                workspace_roots: policy.workspace_roots,
+                enforce_managed_network,
+                network,
+                environment_id,
+                session: &mut session,
+            },
         };
-
-        // Unsandboxed exec-server requests may have foreign cwd values that cannot be prepared
-        // locally, but their effective permissions must still be preserved. In that case, carry
-        // forward the base profile.
-        let permission_profile = pending_sandboxed_request
-            .map_or(base_effective_permission_profile, |pending| {
-                pending.effective_permission_profile
-            });
-
-        Ok(SandboxExecRequest {
-            // 对位 codex 622e9e3696：transform 统一默认 NoOverride；
-            // 控制面的实际选择由调用方在 transform 后覆写（见 exec-server 两侧接线）
-            sandbox_override: SandboxOverride::NoOverride,
-            command: argv,
-            cwd: command.cwd,
-            sandbox_policy_cwd: sandbox_policy_cwd.clone(),
-            env: command.env,
-            network: network.cloned(),
-            network_environment_id: environment_id.map(str::to_string),
-            sandbox,
-            windows_sandbox_level,
-            permission_profile,
-            arg0: arg0_override,
-        })
-    }
-
-    pub fn transform_for_direct_spawn(
-        &self,
-        request: SandboxDirectSpawnTransformRequest<'_>,
-    ) -> Result<SandboxExecRequest, SandboxTransformError> {
-        // 对位 codex 7efc49b258：仅 restricted-token 直接 spawn 进 Windows 包装路
-        // （nova 旧结构外层无条件进、内层按 request.sandbox 再设门槛；本提交对位
-        // 上游改为外层按 transform.sandbox 设门槛、内层无条件 wrap）
-        #[cfg(target_os = "windows")]
-        if request.transform.sandbox == SandboxType::WindowsRestrictedToken {
-            let executor_home = nova_exec_server_utils_home_dir::find_nova_exec_server_home()
-                .map_err(|err| SandboxTransformError::WindowsSandboxPreparation(err.to_string()))?;
-            return self
-                .transform_for_direct_spawn_with_executor_home(request, executor_home.as_path());
-        }
-        self.transform(request.transform)
-    }
-
-    #[cfg(target_os = "windows")]
-    fn transform_for_direct_spawn_with_executor_home(
-        &self,
-        request: SandboxDirectSpawnTransformRequest<'_>,
-        executor_home: &Path,
-    ) -> Result<SandboxExecRequest, SandboxTransformError> {
-        let workspace_roots = request.workspace_roots;
-        let proxy_settings_mode = request.windows_sandbox_proxy_settings_mode;
-        // 对位 codex 7efc49b258：sandbox_exe 改为必填
-        let sandbox_exe = request.transform.sandbox_exe.ok_or_else(|| {
-            SandboxTransformError::WindowsSandboxPreparation(
-                "missing nova executable path".to_string(),
-            )
-        })?;
-        let mut request = self.transform(request.transform)?;
-        // 对位 codex 7efc49b258：移除 `request.sandbox == WindowsRestrictedToken`
-        // 门槛，无条件调 wrap（入口已由外层按 transform.sandbox 把关）
-        wrap_windows_sandbox_exec_request_for_direct_spawn(
-            &mut request,
-            workspace_roots,
-            executor_home,
-            sandbox_exe,
-            proxy_settings_mode,
-        )?;
-        Ok(request)
+        let (cwd, policy_cwd) =
+            prepare_native_sandbox(&mut exec, managed_mitm_ca_trust_bundle_path.as_ref())?;
+        platform.prepare(&mut exec, &cwd, &policy_cwd)?;
+        Ok(wrapped(exec, session))
     }
 }
 
+#[cfg(windows)]
+pub(super) fn windows_proxy_restricting_sid(
+    proxy: Option<&NetworkProxy>,
+    environment_id: Option<&str>,
+) -> Result<Option<String>, SandboxTransformError> {
+    proxy
+        .map(|network| {
+            network
+                .network_proxy_restricting_sid(environment_id)
+                .ok_or_else(|| {
+                    SandboxTransformError::WindowsSandboxPreparation(
+                        "managed Windows proxy route is missing its restricting SID".to_string(),
+                    )
+                })
+        })
+        .transpose()
+}
+
 #[cfg(target_os = "windows")]
-fn wrap_windows_sandbox_exec_request_for_direct_spawn(
+pub(super) fn wrap_windows_file_system_helper(
     request: &mut SandboxExecRequest,
     workspace_roots: &[AbsolutePathBuf],
-    executor_home: &Path,
-    // 对位 codex 7efc49b258：新增 sandbox_exe 参
-    sandbox_exe: &Path,
-    proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+    sandbox_home: &Path,
+    sandbox_exe: Option<&Path>,
 ) -> Result<(), SandboxTransformError> {
-    // TODO(nova): Keep PathUri through the Windows sandbox wrapper boundary.
+    let sandbox_exe = sandbox_exe.ok_or_else(|| {
+        SandboxTransformError::WindowsSandboxPreparation(
+            "missing Nova executor executable path".to_string(),
+        )
+    })?;
+    // TODO(anp): Keep PathUri through the Windows sandbox wrapper boundary.
     let native_cwd =
         request
             .cwd
@@ -679,48 +707,27 @@ fn wrap_windows_sandbox_exec_request_for_direct_spawn(
             "sandbox command was empty".to_string(),
         ));
     };
-    // 对位 codex 7efc49b258：仅当 inner 命令本就是 executor 可执行文件时才物化 helper
-    // transform() may have made the inner command a Codex helper. Only that
+    // transform() may have made the inner command a Nova helper. Only that
     // helper needs materializing; an arbitrary workload such as cmd.exe does not.
     if Path::new(program.as_str()) == sandbox_exe {
         let helper =
-            nova_exec_server_windows_sandbox::resolve_exe_for_launch(sandbox_exe, executor_home);
+            nova_exec_server_windows_sandbox::resolve_exe_for_launch(sandbox_exe, sandbox_home);
         *program = helper.to_string_lossy().into_owned();
     }
 
     let inner_command = std::mem::take(&mut request.command);
     let proxy_enforced = request.network.is_some();
-    let network_proxy_restricting_sid = request
-        .network
-        .as_ref()
-        .map(|network| {
-            network
-                .network_proxy_restricting_sid(request.network_environment_id.as_deref())
-                .ok_or_else(|| {
-                    SandboxTransformError::WindowsSandboxPreparation(
-                        "managed Windows proxy route is missing its restricting SID".to_string(),
-                    )
-                })
-        })
-        .transpose()?;
-    let use_elevated = windows_sandbox_uses_elevated_backend(request.windows_sandbox_level);
-    let overrides = if use_elevated {
-        resolve_windows_elevated_filesystem_overrides(
-            request.sandbox,
-            &request.permission_profile,
-            &native_sandbox_policy_cwd,
-            use_elevated,
-            // 对位 codex 7efc49b258：传入 workload env
-            &request.env,
-        )
-    } else {
-        resolve_windows_restricted_token_filesystem_overrides(
-            request.sandbox,
-            &request.permission_profile,
-            &native_sandbox_policy_cwd,
-            request.windows_sandbox_level,
-        )
-    }
+    let network_proxy_restricting_sid = windows_proxy_restricting_sid(
+        request.network.as_ref(),
+        request.network_environment_id.as_deref(),
+    )?;
+    let overrides = WindowsSandboxFilesystemOverrides::resolve(
+        request.sandbox,
+        &request.permission_profile,
+        &native_sandbox_policy_cwd,
+        request.windows_sandbox_level,
+        &request.env,
+    )
     .map_err(SandboxTransformError::WindowsSandboxPreparation)?;
     let empty_paths: &[AbsolutePathBuf] = &[];
     let read_roots_override = overrides
@@ -748,20 +755,19 @@ fn wrap_windows_sandbox_exec_request_for_direct_spawn(
             request.windows_sandbox_level,
             proxy_enforced,
             network_proxy_restricting_sid.as_deref(),
-            proxy_settings_mode,
+            WindowsSandboxProxySettingsMode::Preserve,
             read_roots_override,
             read_roots_include_platform_defaults,
             write_roots_override,
             deny_read_paths_override,
             deny_write_paths_override,
-            executor_home,
+            sandbox_home,
         )
         .map_err(|err| SandboxTransformError::WindowsSandboxPreparation(err.to_string()))?;
 
     request.command = Vec::with_capacity(1 + wrapper_args.len());
-    // 对位 codex 7efc49b258：外层命令改用 sandbox_exe（不再用 inner program）
-    // This outer process interprets Codex wrapper arguments, so it must be the
-    // supplied Codex executable even when the inner command is another program.
+    // This outer process interprets Nova wrapper arguments, so it must be the
+    // supplied Nova executable even when the inner command is another program.
     request
         .command
         .push(sandbox_exe.to_string_lossy().into_owned());
@@ -781,8 +787,6 @@ fn add_windows_sandbox_wrapper_setup_env(env: &mut HashMap<String, String>) {
     );
 }
 
-// 对位 codex 39f4277087：registered_core 参数 + NOVA_EXEC_SERVER_WINDOWS_REGISTERED_CORE
-// 传播（锚点名 CODEX_WINDOWS_REGISTERED_CORE）。
 #[cfg(target_os = "windows")]
 fn add_windows_sandbox_wrapper_setup_env_from_vars(
     env: &mut HashMap<String, String>,
@@ -790,12 +794,9 @@ fn add_windows_sandbox_wrapper_setup_env_from_vars(
     registered_core: bool,
 ) {
     // This outer helper must use the parent's runtime selection, not shell-policy overrides.
-    env.retain(|key, _| !key.eq_ignore_ascii_case("NOVA_EXEC_SERVER_WINDOWS_REGISTERED_CORE"));
+    env.retain(|key, _| !key.eq_ignore_ascii_case("NOVA_WINDOWS_REGISTERED_CORE"));
     if registered_core {
-        env.insert(
-            "NOVA_EXEC_SERVER_WINDOWS_REGISTERED_CORE".into(),
-            "1".into(),
-        );
+        env.insert("NOVA_WINDOWS_REGISTERED_CORE".into(), "1".into());
     }
     for (key, value) in vars {
         let key = key.to_string_lossy().into_owned();
@@ -807,87 +808,6 @@ fn add_windows_sandbox_wrapper_setup_env_from_vars(
         }
         env.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
         env.insert(key, value.to_string_lossy().into_owned());
-    }
-}
-
-pub fn compatibility_sandbox_policy_for_permission_profile(
-    permissions: &PermissionProfile,
-    cwd: &Path,
-) -> SandboxPolicy {
-    permissions
-        .to_legacy_sandbox_policy(cwd)
-        .unwrap_or_else(|_| {
-            let (file_system_policy, network_policy) = permissions.to_runtime_permissions();
-            compatibility_workspace_write_policy(file_system_policy, network_policy, cwd)
-        })
-}
-
-fn compatibility_workspace_write_policy(
-    file_system_policy: FileSystemSandboxPolicy,
-    network_policy: NetworkSandboxPolicy,
-    cwd: &Path,
-) -> SandboxPolicy {
-    let cwd_abs = AbsolutePathBuf::from_absolute_path(cwd).ok();
-    let writable_roots = file_system_policy
-        .get_writable_roots_with_cwd(cwd)
-        .into_iter()
-        .map(|root| root.root)
-        .filter(|root| cwd_abs.as_ref() != Some(root))
-        .collect();
-    let tmpdir_writable = std::env::var_os("TMPDIR")
-        .filter(|tmpdir| !tmpdir.is_empty())
-        .and_then(|tmpdir| {
-            AbsolutePathBuf::from_absolute_path(std::path::PathBuf::from(tmpdir)).ok()
-        })
-        .is_some_and(|tmpdir| {
-            file_system_policy.can_write_local_path_with_cwd(tmpdir.as_path(), cwd)
-        });
-    let slash_tmp = Path::new("/tmp");
-    let slash_tmp_writable = slash_tmp.is_absolute()
-        && slash_tmp.is_dir()
-        && file_system_policy.can_write_local_path_with_cwd(slash_tmp, cwd);
-
-    SandboxPolicy::WorkspaceWrite {
-        writable_roots,
-        network_access: network_policy.is_enabled(),
-        exclude_tmpdir_env_var: !tmpdir_writable,
-        exclude_slash_tmp: !slash_tmp_writable,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_linux_bubblewrap_is_supported(
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-    use_legacy_landlock: bool,
-    allow_network_for_proxy: bool,
-    is_wsl1: bool,
-) -> Result<(), SandboxTransformError> {
-    let requires_bubblewrap = allow_network_for_proxy
-        || (!use_legacy_landlock && !file_system_sandbox_policy.has_full_disk_write_access());
-    if is_wsl1 && requires_bubblewrap {
-        return Err(SandboxTransformError::Wsl1UnsupportedForBubblewrap);
-    }
-
-    Ok(())
-}
-
-fn os_argv_to_strings(argv: Vec<OsString>) -> Vec<String> {
-    argv.into_iter()
-        .map(os_string_to_command_component)
-        .collect()
-}
-
-fn os_string_to_command_component(value: OsString) -> String {
-    value
-        .into_string()
-        .unwrap_or_else(|value| value.to_string_lossy().into_owned())
-}
-
-fn linux_sandbox_arg0_override(exe: &Path) -> String {
-    if exe.file_name().and_then(|name| name.to_str()) == Some(NOVA_EXEC_SERVER_LINUX_SANDBOX_ARG0) {
-        os_string_to_command_component(exe.as_os_str().to_owned())
-    } else {
-        NOVA_EXEC_SERVER_LINUX_SANDBOX_ARG0.to_string()
     }
 }
 

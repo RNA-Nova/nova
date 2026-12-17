@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use nova_exec_server_protocol::JSONRPCErrorError;
 
 use crate::ExecServerRuntimePaths;
@@ -26,9 +28,10 @@ impl ProcessHandler {
         notifications: RpcNotificationSender,
         telemetry: ExecServerTelemetry,
         runtime_paths: ExecServerRuntimePaths,
+        output_retention: Duration,
     ) -> Self {
         Self {
-            process: LocalProcess::new(notifications, telemetry, runtime_paths),
+            process: LocalProcess::new(notifications, telemetry, runtime_paths, output_retention),
         }
     }
 

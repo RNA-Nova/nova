@@ -3,26 +3,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use nova_exec_server_protocol::JSONRPCErrorError;
-use nova_exec_server_protocol_core::models::PermissionProfile;
-use nova_exec_server_protocol_core::permissions::FileSystemAccessMode;
-use nova_exec_server_protocol_core::permissions::FileSystemPath;
-use nova_exec_server_protocol_core::permissions::FileSystemSandboxEntry;
-use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy;
-use nova_exec_server_protocol_core::permissions::FileSystemSpecialPath;
-use nova_exec_server_protocol_core::permissions::NetworkSandboxPolicy;
 use nova_exec_server_sandboxing::SandboxCommand;
-use nova_exec_server_sandboxing::SandboxDirectSpawnTransformRequest;
 use nova_exec_server_sandboxing::SandboxExecRequest;
+use nova_exec_server_sandboxing::SandboxExecutables;
 use nova_exec_server_sandboxing::SandboxManager;
 use nova_exec_server_sandboxing::SandboxTransformRequest;
-use nova_exec_server_sandboxing::SandboxType;
-use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-use nova_exec_server_utils_absolute_path::canonicalize_preserving_symlinks;
-#[cfg(any(windows, test))]
-use nova_exec_server_utils_path_uri::LegacyAppPathString;
-#[cfg(any(windows, test))]
-use nova_exec_server_utils_path_uri::PathConvention;
 use nova_exec_server_utils_path_uri::PathUri;
 use nova_exec_server_utils_pty::Child;
 use nova_exec_server_utils_pty::ChildStdin;
@@ -46,10 +31,8 @@ use crate::rpc::internal_error;
 use crate::rpc::invalid_request;
 
 const FS_HELPER_ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "TMP", "TEMP"];
-/// helper 不应答时的收尸等待上限：先在窗口内等其自行退出，超时再强杀
 #[cfg(any(windows, test))]
 const FS_HELPER_EXIT_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 2);
-/// helper stderr 的限量排空上限（超出部分丢弃但继续排空，仅作诊断）
 #[cfg(any(windows, test))]
 const MAX_FS_HELPER_STDERR_BYTES: u64 = 4096;
 #[cfg(debug_assertions)]
@@ -61,12 +44,6 @@ const FS_HELPER_BAZEL_BWRAP_ENV_ALLOWLIST: &[&str] = &[
     "TEST_SRCDIR",
     "TEST_WORKSPACE",
 ];
-
-#[derive(Debug, PartialEq, Eq)]
-struct SandboxCwd {
-    uri: PathUri,
-    native: AbsolutePathBuf,
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct FileSystemSandboxRunner {
@@ -88,11 +65,18 @@ impl FileSystemSandboxRunner {
         sandbox: &FileSystemSandboxContext,
         request: FsHelperRequest,
     ) -> Result<FsHelperPayload, JSONRPCErrorError> {
-        let command = self.prepare_command(sandbox)?;
-        // 对位 codex cba716c0f1：helper 启动前跑完整性检查（纯观测，不影响执行）
-        crate::run_integrity_checks(&command).await;
+        let command = self.prepare_command(sandbox).await?;
         let request_json = serde_json::to_vec(&request).map_err(json_error)?;
         run_command(command, request_json).await
+    }
+
+    pub(crate) async fn prepare_command(
+        &self,
+        sandbox: &FileSystemSandboxContext,
+    ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
+        let command = self.sandbox_command(sandbox)?;
+        crate::run_integrity_checks((&command).into()).await;
+        Ok(command)
     }
 
     #[tracing::instrument(
@@ -100,275 +84,68 @@ impl FileSystemSandboxRunner {
         skip_all,
         fields(permission_entries = tracing::field::Empty)
     )]
-    pub(crate) fn prepare_command(
+    fn sandbox_command(
         &self,
         sandbox: &FileSystemSandboxContext,
     ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
-        let cwd = sandbox_cwd(sandbox)?;
-        let native_workspace_roots = sandbox
-            .workspace_roots
-            .iter()
-            .map(native_workspace_root)
-            .collect::<Result<Vec<_>, _>>()?;
-        let workspace_roots = native_workspace_roots.as_slice();
-        // 对位 codex 841b5490b2：本机兼容校验在执法侧显式进行，
-        // permissions 已是 PermissionProfile（转换不再夹带本机校验）。
-        sandbox
-            .validate_file_system_paths_for_current_host()
-            .map_err(|err| invalid_request(err.to_string()))?;
-        let native_permissions = sandbox
-            .permissions
-            .clone()
-            .materialize_project_roots_with_workspace_roots(workspace_roots);
-        let mut file_system_policy = native_permissions.file_system_sandbox_policy();
-        tracing::Span::current().record("permission_entries", file_system_policy.entries.len());
-        let helper_read_roots = if sandbox.use_legacy_landlock {
-            Vec::new()
-        } else {
-            helper_read_roots(&self.runtime_paths)
-        };
-        add_helper_runtime_permissions(
-            &mut file_system_policy,
-            &helper_read_roots,
-            cwd.native.as_path(),
-        );
-        // 对位 codex 3b2d9a69e6：Linux 的别名规整由沙箱 helper 完成；
-        // 在此处同步探查无关权限根会占用执行端 runtime 线程。
-        #[cfg(not(target_os = "linux"))]
-        normalize_file_system_policy_root_aliases(&mut file_system_policy)?;
-        // 对位 codex 841b5490b2：Windows 直启包装器会按 helper cwd 重估策略，
-        // 先把 cwd 相对的拒绝 glob 绑定到策略目录，再把 helper 挪到文件系统根。
-        #[cfg(windows)]
-        bind_windows_cwd_relative_deny_read_globs(&mut file_system_policy, &cwd.uri)?;
-        let network_policy = NetworkSandboxPolicy::Restricted;
-        let permission_profile = PermissionProfile::from_runtime_permissions_with_enforcement(
-            native_permissions.enforcement(),
-            &file_system_policy,
-            network_policy,
-        );
-        self.sandbox_exec_request(&permission_profile, &cwd, workspace_roots, sandbox)
-    }
-
-    fn sandbox_exec_request(
-        &self,
-        permission_profile: &PermissionProfile,
-        cwd: &SandboxCwd,
-        workspace_roots: &[AbsolutePathBuf],
-        sandbox_context: &FileSystemSandboxContext,
-    ) -> Result<SandboxExecRequest, JSONRPCErrorError> {
         let helper = &self.runtime_paths.executor_self_exe;
-        // fail-closed：fs helper 必须使用更窄的 FileSystemHelper profile，
-        // 平台沙箱不可用时显式报错而不是静默裸跑
         let sandbox_manager = SandboxManager::for_file_system_helpers()
             .with_linux_sandbox_pid_namespace(self.runtime_paths.linux_sandbox_pid_namespace);
-        // 对位 codex d13aeb77ea：fs helper 同样套用 NOVA_HOME symlink opt-out
         #[cfg(target_os = "macos")]
         let sandbox_manager = sandbox_manager.with_allowed_symlinked_nova_home(
             self.runtime_paths.allowed_symlinked_nova_home.clone(),
         );
-        let (sandbox, windows_sandbox_level) = crate::sandbox_selection::select_sandbox(
-            &sandbox_manager,
-            permission_profile,
-            sandbox_context,
-            /*has_managed_network_requirements*/ false,
-        );
-        if sandbox == SandboxType::None {
-            return Err(invalid_request(
-                "filesystem sandbox cannot be enforced on this executor".to_string(),
-            ));
-        }
-        // 对位 codex 841b5490b2：请求全部使用绝对路径；helper 可以从文件系统根
-        // 启动（策略 cwd 被删也能拉起）。Windows 上保留其盘符/共享以撑住 `:root` 规则。
-        let helper_cwd = cwd
-            .native
+        let (selection, windows_sandbox_level) =
+            crate::sandbox_selection::sandbox_selection(sandbox);
+        // Requests use absolute paths. Start at the filesystem root even if the policy cwd was
+        // removed, retaining its drive or share on Windows and handling opaque native paths.
+        let helper_cwd = sandbox
+            .cwd
+            .to_abs_path()
+            .map_err(|err| invalid_request(err.to_string()))?
             .ancestors()
             .last()
             .ok_or_else(|| invalid_request("filesystem sandbox cwd has no root".to_string()))?;
         let command = SandboxCommand {
-            program: helper.as_path().as_os_str().to_owned(),
+            program: helper.as_os_str().to_owned(),
             args: vec![NOVA_EXEC_SERVER_FS_HELPER_ARG1.to_string()],
             cwd: PathUri::from_abs_path(&helper_cwd),
             env: self.helper_env.clone(),
             managed_network: None,
             additional_permissions: None,
         };
-        // 对位 codex 622e9e3696：transform 后的请求覆写控制面选定的覆盖决策
-        // （仅观测随行，不改变沙箱命令）
         let mut request = sandbox_manager
-            .transform_for_direct_spawn(SandboxDirectSpawnTransformRequest {
-                workspace_roots,
-                windows_sandbox_proxy_settings_mode:
-                    nova_exec_server_sandboxing::WindowsSandboxProxySettingsMode::Preserve,
-                transform: SandboxTransformRequest {
-                    command,
-                    permissions: permission_profile,
-                    sandbox,
-                    enforce_managed_network: false,
-                    environment_id: None,
-                    network: None,
-                    sandbox_policy_cwd: &cwd.uri,
-                    sandbox_exe: if cfg!(windows) {
-                        Some(self.runtime_paths.executor_self_exe.as_path())
-                    } else {
-                        self.runtime_paths.executor_linux_sandbox_exe.as_deref()
-                    },
-                    use_legacy_landlock: sandbox_context.use_legacy_landlock,
-                    windows_sandbox_level: windows_sandbox_level.unwrap_or(
-                        nova_exec_server_protocol_core::config_types::WindowsSandboxLevel::Disabled,
-                    ),
+            .transform(SandboxTransformRequest {
+                command,
+                permissions: &sandbox.permissions,
+                workspace_roots: Some(&sandbox.workspace_roots),
+                selection,
+                network: Default::default(),
+                sandbox_policy_cwd: &sandbox.cwd,
+                executables: SandboxExecutables::Executor {
+                    codex: helper,
+                    linux_sandbox: self.runtime_paths.executor_linux_sandbox_exe.as_ref(),
+                    arg0: None,
                 },
+                use_legacy_landlock: sandbox.use_legacy_landlock,
+                windows_sandbox_level,
             })
-            .map_err(|err| invalid_request(format!("failed to prepare fs sandbox: {err}")))?;
-        request.sandbox_override = sandbox_context.sandbox_override;
+            .map_err(|err| match err {
+                nova_exec_server_sandboxing::SandboxTransformError::SandboxUnavailable => {
+                    invalid_request(
+                        "filesystem sandbox cannot be enforced on this executor".to_string(),
+                    )
+                }
+                nova_exec_server_sandboxing::SandboxTransformError::InvalidPolicy(err) => {
+                    invalid_request(err.to_string())
+                }
+                err => invalid_request(format!("failed to prepare fs sandbox: {err}")),
+            })?
+            .into_command_request()
+            .map_err(io_error)?;
+        request.sandbox_override = sandbox.sandbox_override;
         Ok(request)
     }
-}
-
-fn sandbox_cwd(sandbox: &FileSystemSandboxContext) -> Result<SandboxCwd, JSONRPCErrorError> {
-    // 对位 codex 841b5490b2：cwd 必填（省略情形已在 executor 入口解析归一）。
-    Ok(SandboxCwd {
-        native: native_sandbox_cwd(&sandbox.cwd)?,
-        uri: sandbox.cwd.clone(),
-    })
-}
-
-fn native_sandbox_cwd(cwd: &PathUri) -> Result<AbsolutePathBuf, JSONRPCErrorError> {
-    cwd.to_abs_path()
-        .map_err(|err| invalid_request(err.to_string()))
-}
-
-fn native_workspace_root(root: &PathUri) -> Result<AbsolutePathBuf, JSONRPCErrorError> {
-    root.to_abs_path().map_err(|err| {
-        invalid_request(format!(
-            "file system sandbox workspace root is not native to this exec-server host: {err}"
-        ))
-    })
-}
-
-fn helper_read_roots(runtime_paths: &ExecServerRuntimePaths) -> Vec<AbsolutePathBuf> {
-    // 只读挂根收紧为可执行文件本身：helper 只需要加载这两个 exe，
-    // 不给它们的父目录开口（父目录可能还放着其他敏感文件）
-    let mut roots = vec![runtime_paths.executor_self_exe.clone()];
-    if let Some(path) = &runtime_paths.executor_linux_sandbox_exe
-        && !roots.contains(path)
-    {
-        roots.push(path.clone());
-    }
-    roots
-}
-
-fn add_helper_runtime_permissions(
-    file_system_policy: &mut FileSystemSandboxPolicy,
-    helper_read_roots: &[AbsolutePathBuf],
-    cwd: &std::path::Path,
-) {
-    if !file_system_policy.has_full_disk_read_access() {
-        let minimal_read_entry = FileSystemSandboxEntry::new(
-            FileSystemPath::Special {
-                value: FileSystemSpecialPath::Minimal,
-            },
-            FileSystemAccessMode::Read,
-        );
-        if !file_system_policy.entries.contains(&minimal_read_entry) {
-            file_system_policy.entries.push(minimal_read_entry);
-        }
-    }
-
-    for helper_read_root in helper_read_roots {
-        if file_system_policy.can_read_local_path_with_cwd(helper_read_root.as_path(), cwd) {
-            continue;
-        }
-
-        file_system_policy.entries.push(FileSystemSandboxEntry::new(
-            helper_read_root.clone().into(),
-            FileSystemAccessMode::Read,
-        ));
-    }
-}
-
-/// 对位 codex 841b5490b2 `bind_windows_cwd_relative_deny_read_globs`：
-/// Windows 直启包装器会用 helper cwd 重新评估策略——在把 helper 启动目录挪到
-/// 文件系统根之前，先把 cwd 相对的拒绝 glob 绑定到策略目录（~ 家相对模式除外）。
-#[cfg(any(windows, test))]
-fn bind_windows_cwd_relative_deny_read_globs(
-    file_system_policy: &mut FileSystemSandboxPolicy,
-    cwd: &PathUri,
-) -> Result<(), JSONRPCErrorError> {
-    // The Windows direct-spawn wrapper reevaluates the profile using the helper cwd.
-    // Bind cwd-relative denials before moving the helper to the filesystem root.
-    for entry in &mut file_system_policy.entries {
-        if let FileSystemPath::GlobPattern { pattern } = &mut entry.path
-            && entry.access == FileSystemAccessMode::Deny
-            && PathConvention::Windows
-                .home_relative_suffix(pattern)
-                .is_none()
-            && LegacyAppPathString::from_string(pattern.as_str())
-                .to_path_uri(PathConvention::Windows)
-                .is_err()
-        {
-            cwd.validate_glob_directory(PathConvention::Windows)
-                .map_err(|err| invalid_request(err.to_string()))?;
-            *pattern = cwd
-                .join(pattern.as_str())
-                .map_err(|err| invalid_request(err.to_string()))?
-                .inferred_native_path_string();
-        }
-    }
-    Ok(())
-}
-
-// 对位 codex 3b2d9a69e6：Linux 不在此规整（helper 侧处理）；
-// macOS 走系统别名规整，失败即拒绝请求。
-#[cfg(not(target_os = "linux"))]
-fn normalize_file_system_policy_root_aliases(
-    file_system_policy: &mut FileSystemSandboxPolicy,
-) -> Result<(), JSONRPCErrorError> {
-    for entry in &mut file_system_policy.entries {
-        // 别名规整用的是本执行端的文件系统；外来平台或 opaque 的 PathUri 原样保留。
-        if let FileSystemPath::Path { path } = &mut entry.path
-            && let Ok(native_path) = path.to_abs_path()
-        {
-            #[cfg(target_os = "macos")]
-            {
-                *path = native_path
-                    .normalize_system_aliases()
-                    .map_err(|error| {
-                        invalid_request(format!("failed to normalize {path}: {error}"))
-                    })?
-                    .into();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                *path = normalize_top_level_alias(native_path).into();
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn normalize_top_level_alias(path: AbsolutePathBuf) -> AbsolutePathBuf {
-    let raw_path = path.to_path_buf();
-    for ancestor in raw_path.ancestors() {
-        if std::fs::symlink_metadata(ancestor).is_err() {
-            continue;
-        }
-        let Ok(normalized_ancestor) = canonicalize_preserving_symlinks(ancestor) else {
-            continue;
-        };
-        if normalized_ancestor == ancestor {
-            continue;
-        }
-        let Ok(suffix) = raw_path.strip_prefix(ancestor) else {
-            continue;
-        };
-        if let Ok(normalized_path) =
-            AbsolutePathBuf::from_absolute_path(normalized_ancestor.join(suffix))
-        {
-            return normalized_path;
-        }
-    }
-    path
 }
 
 fn helper_env() -> HashMap<String, String> {
@@ -392,10 +169,10 @@ fn helper_env_key_is_allowed(key: &str) -> bool {
         // CoreFoundation consults this before falling back to user lookup during helper startup.
         || (cfg!(target_os = "macos") && key == "__CF_USER_TEXT_ENCODING")
         || bazel_bwrap_env_key_is_allowed(key)
-        // 对位 codex 023d81b057：MXC 需要 SystemDrive 解析平台目录、
-        // LOCALAPPDATA 创建沙箱 helper 进程。
+        // MXC needs SystemDrive to resolve platform directories, and SystemRoot and
+        // LOCALAPPDATA to create the sandboxed helper process.
         || (cfg!(windows)
-            && ["PATH", "SystemDrive", "LOCALAPPDATA"]
+            && ["PATH", "SystemDrive", "SystemRoot", "LOCALAPPDATA"]
                 .iter()
                 .any(|allowed| key.eq_ignore_ascii_case(allowed)))
 }
@@ -410,7 +187,6 @@ fn bazel_bwrap_env_key_is_allowed(_key: &str) -> bool {
     false
 }
 
-// 对位 codex 39f4277087：spawn 走 utils-pty 原生命令（见 spawn_command）。
 #[tracing::instrument(name = "fs.sandbox_execute", skip_all)]
 async fn run_command(
     command: SandboxExecRequest,
@@ -456,25 +232,6 @@ async fn run_command(
     }
 }
 
-/// 等待一次性 helper 退出并收集其输出：非零退出即内部错误（附 stderr 摘要）。
-/// 一次性请求与沙箱开门（sandboxed_file_open）共用。
-#[cfg(not(windows))]
-pub(crate) async fn wait_for_helper_output(
-    child: Child,
-) -> Result<std::process::Output, JSONRPCErrorError> {
-    let output = child.wait_with_output().await.map_err(io_error)?;
-    if !output.status.success() {
-        return Err(internal_error(format!(
-            "fs sandbox helper failed with status {status}: {stderr}",
-            status = output.status,
-            stderr = String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(output)
-}
-
-/// 读取 helper stdout 的一行响应帧（Windows 开门路径：helper 回完响应行后
-/// 仍保活句柄等待 ack，不能 wait 退出再读）。
 #[cfg(any(windows, test))]
 pub(crate) async fn read_helper_response(
     stdout: impl tokio::io::AsyncRead + Unpin,
@@ -492,7 +249,6 @@ pub(crate) async fn read_helper_response(
     Ok(response)
 }
 
-/// helper stderr 的后台限量排空（超出上限丢弃余量但继续排到 EOF，仅作诊断）。
 #[cfg(any(windows, test))]
 pub(crate) fn drain_helper_stderr(
     child: &mut Child,
@@ -511,8 +267,6 @@ pub(crate) fn drain_helper_stderr(
     })
 }
 
-/// 响应读取完毕后回收 helper（Windows 开门路径：ack 已发，helper 应立即退出；
-/// 超时不退则强杀收尸），并按退出状态把 helper 失败归为内部错误。
 #[cfg(any(windows, test))]
 pub(crate) async fn reap_helper_after_response(
     mut child: Child,
@@ -546,33 +300,38 @@ pub(crate) async fn reap_helper_after_response(
     )))
 }
 
-// 对位 codex 39f4277087：经 nova_exec_server_utils_pty::Command 原生 spawn——
-// ReturnError 禁止 fork 回退重试，macOS 以 DescriptorPolicy::Explicit 替代
-// pre_exec 关 fd（保住 posix_spawn 免 fork 路径；tests/macos_fs_spawn.rs 守此语义）。
+#[cfg(not(windows))]
+pub(crate) async fn wait_for_helper_output(
+    child: Child,
+) -> Result<std::process::Output, JSONRPCErrorError> {
+    let output = child.wait_with_output().await.map_err(io_error)?;
+    if !output.status.success() {
+        return Err(internal_error(format!(
+            "fs sandbox helper failed with status {status}: {stderr}",
+            status = output.status,
+            stderr = String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output)
+}
+
 pub(crate) fn spawn_command(
-    SandboxExecRequest {
-        command: argv,
-        cwd,
-        mut env,
-        arg0,
-        ..
-    }: SandboxExecRequest,
+    request: SandboxExecRequest,
     stdin: ChildStdin,
 ) -> Result<Child, JSONRPCErrorError> {
-    let Some((program, args)) = argv.split_first() else {
+    let Some((program, args)) = request.program_and_args() else {
         return Err(invalid_request("fs sandbox command was empty".to_string()));
     };
     let mut command = Command::new(program);
+    command.args(args);
     #[cfg(unix)]
-    if let Some(arg0) = arg0 {
+    if let Some(arg0) = request.arg0 {
         command.arg0(arg0);
     }
-    #[cfg(not(unix))]
-    let _ = arg0;
-    command.args(args);
-    // TODO(nova): Keep PathUri through the filesystem helper launch boundary.
-    let cwd = cwd.to_abs_path().map_err(io_error)?;
+    // TODO(anp): Keep PathUri through the filesystem helper launch boundary.
+    let cwd = request.cwd.to_abs_path().map_err(io_error)?;
     command.current_dir(cwd.as_path());
+    let mut env = request.env;
     env.retain(|name, _| {
         !nova_exec_server_protocol_core::shell_environment::is_non_inheritable_env_var(name)
     });
@@ -596,14 +355,13 @@ fn json_error(err: serde_json::Error) -> JSONRPCErrorError {
     ))
 }
 
-// 沙箱化 fs helper 的边界行为测试（移植自 codex exec-server 的
-// fs_sandbox_windows_tests.rs——前三个用例跨平台跑，后两个 cfg(windows)）
-#[cfg(all(test, any(unix, windows)))]
+#[cfg(test)]
 #[path = "fs_sandbox_windows_tests.rs"]
-mod helper_boundary_tests;
+mod windows_tests;
 
 #[cfg(test)]
 mod tests {
+    use nova_exec_server_protocol_core::sandbox::SandboxOverride;
     use std::collections::HashMap;
     use std::ffi::OsString;
 
@@ -614,8 +372,6 @@ mod tests {
     use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy;
     use nova_exec_server_protocol_core::permissions::FileSystemSpecialPath;
     use nova_exec_server_protocol_core::permissions::NetworkSandboxPolicy;
-    // 对位 codex 622e9e3696
-    use nova_exec_server_protocol_core::sandbox::SandboxOverride;
     use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
     use nova_exec_server_utils_path_uri::PathUri;
     use pretty_assertions::assert_eq;
@@ -623,66 +379,9 @@ mod tests {
     use crate::ExecServerRuntimePaths;
 
     use super::FileSystemSandboxRunner;
-    use super::SandboxCwd;
-    use super::add_helper_runtime_permissions;
-    use super::bind_windows_cwd_relative_deny_read_globs;
     use super::helper_env;
     use super::helper_env_from_vars;
     use super::helper_env_key_is_allowed;
-    use super::helper_read_roots;
-    use super::sandbox_cwd;
-
-    #[test]
-    fn helper_permissions_enable_minimal_reads_for_restricted_profile() {
-        let cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
-            .expect("absolute cwd");
-        let mut policy = restricted_policy(Vec::new());
-
-        add_helper_runtime_permissions(&mut policy, /*helper_read_roots*/ &[], cwd.as_path());
-
-        assert!(policy.include_platform_defaults());
-    }
-
-    #[test]
-    fn helper_permissions_enable_minimal_reads_for_restricted_profile_with_writes() {
-        let cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
-            .expect("absolute cwd");
-        let mut policy = restricted_policy(vec![path_entry(
-            cwd.join("writable"),
-            FileSystemAccessMode::Write,
-        )]);
-
-        add_helper_runtime_permissions(&mut policy, /*helper_read_roots*/ &[], cwd.as_path());
-
-        assert!(policy.include_platform_defaults());
-    }
-
-    #[test]
-    fn helper_permissions_preserve_existing_writes() {
-        let executor_self_exe = std::env::current_exe().expect("current exe");
-        let runtime_paths = ExecServerRuntimePaths::new(
-            executor_self_exe,
-            /*executor_linux_sandbox_exe*/ None,
-        )
-        .expect("runtime paths");
-        let cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
-            .expect("absolute cwd");
-        let writable = cwd.join("writable");
-        let mut policy = restricted_policy(vec![path_entry(
-            writable.clone(),
-            FileSystemAccessMode::Write,
-        )]);
-        let readable = runtime_paths.executor_self_exe.clone();
-
-        add_helper_runtime_permissions(
-            &mut policy,
-            &helper_read_roots(&runtime_paths),
-            cwd.as_path(),
-        );
-
-        assert!(policy.can_read_local_path_with_cwd(readable.as_path(), cwd.as_path()));
-        assert!(policy.can_write_local_path_with_cwd(writable.as_path(), cwd.as_path()));
-    }
 
     #[test]
     fn helper_env_carries_only_allowlisted_runtime_vars() {
@@ -704,7 +403,7 @@ mod tests {
         let env = helper_env_from_vars(
             [
                 ("PATH", "/usr/bin:/bin"),
-                ("TMPDIR", "/tmp/nova-tmp"),
+                ("TMPDIR", "/tmp/codex"),
                 ("TMP", "/tmp"),
                 ("TEMP", "/tmp"),
                 ("HOME", "/home/user"),
@@ -718,7 +417,7 @@ mod tests {
             env,
             HashMap::from([
                 ("PATH".to_string(), "/usr/bin:/bin".to_string()),
-                ("TMPDIR".to_string(), "/tmp/nova-tmp".to_string()),
+                ("TMPDIR".to_string(), "/tmp/codex".to_string()),
                 ("TMP".to_string(), "/tmp".to_string()),
                 ("TEMP".to_string(), "/tmp".to_string()),
             ])
@@ -753,6 +452,7 @@ mod tests {
                 ("Path", r"C:\Windows\System32"),
                 ("LocalAppData", r"C:\Users\test\AppData\Local"),
                 ("SystemDrive", "C:"),
+                ("systemROOT", r"C:\Windows"),
                 ("PATH_INJECTION", "bad"),
                 ("OPENAI_API_KEY", "secret"),
             ]
@@ -768,6 +468,7 @@ mod tests {
                     r"C:\Users\test\AppData\Local".to_string()
                 ),
                 ("SystemDrive".to_string(), "C:".to_string()),
+                ("systemROOT".to_string(), r"C:\Windows".to_string()),
             ])
         );
     }
@@ -792,26 +493,14 @@ mod tests {
         let file_system_policy = restricted_policy(vec![
             #[cfg(windows)]
             special_entry(FileSystemSpecialPath::Root, FileSystemAccessMode::Read),
-            path_entry(native_cwd.clone(), FileSystemAccessMode::Write),
+            path_entry(native_cwd, FileSystemAccessMode::Write),
         ]);
-        let network_policy = NetworkSandboxPolicy::Restricted;
-        let permission_profile =
-            PermissionProfile::from_runtime_permissions(&file_system_policy, network_policy);
-        let sandbox_context = sandbox_context_with_cwd(&file_system_policy, cwd.clone());
-        let sandbox_cwd = SandboxCwd {
-            uri: cwd,
-            native: native_cwd,
-        };
+        let sandbox_context = sandbox_context_with_cwd(&file_system_policy, cwd);
         #[cfg(windows)]
         let sandbox_context = {
-            let error = runner
-                .sandbox_exec_request(
-                    &permission_profile,
-                    &sandbox_cwd,
-                    std::slice::from_ref(&sandbox_cwd.native),
-                    &sandbox_context,
-                )
-                .expect_err("disabled Windows sandbox must not run the helper unsandboxed");
+            let Err(error) = runner.sandbox_command(&sandbox_context) else {
+                panic!("disabled Windows sandbox must not run the helper unsandboxed");
+            };
             assert_eq!(
                 error.message,
                 "filesystem sandbox cannot be enforced on this executor"
@@ -824,50 +513,31 @@ mod tests {
         };
 
         let request = runner
-            .sandbox_exec_request(
-                &permission_profile,
-                &sandbox_cwd,
-                std::slice::from_ref(&sandbox_cwd.native),
-                &sandbox_context,
-            )
+            .sandbox_command(&sandbox_context)
             .expect("sandbox exec request");
 
         assert_eq!(request.env.get(&path_key), Some(&path));
     }
 
     #[test]
-    fn sandbox_cwd_uses_context_cwd() {
-        let native_cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
-            .expect("absolute cwd");
-        let cwd = PathUri::from_abs_path(&native_cwd);
-        let policy = restricted_policy(vec![special_entry(
-            FileSystemSpecialPath::project_roots(/*subpath*/ None),
-            FileSystemAccessMode::Write,
-        )]);
-        let sandbox_context = sandbox_context_with_cwd(&policy, cwd.clone());
+    fn sandbox_command_rejects_non_native_policy_cwd() {
+        #[cfg(unix)]
+        let foreign_uri = "file://server/share/checkout";
+        #[cfg(windows)]
+        let foreign_uri = "file:///usr/local/checkout";
+        let cwd = PathUri::parse(foreign_uri).expect("valid foreign URI");
+        let sandbox = sandbox_context_with_cwd(&FileSystemSandboxPolicy::read_only(), cwd.clone());
+        let paths = ExecServerRuntimePaths::new(
+            std::env::current_exe().expect("current executable"),
+            /*executor_linux_sandbox_exe*/ None,
+        )
+        .expect("runtime paths");
 
+        let error = FileSystemSandboxRunner::new(paths)
+            .sandbox_command(&sandbox)
+            .expect_err("non-native policy cwd should be rejected");
         assert_eq!(
-            sandbox_cwd(&sandbox_context).expect("sandbox cwd"),
-            SandboxCwd {
-                uri: cwd,
-                native: native_cwd
-            }
-        );
-    }
-
-    #[test]
-    fn sandbox_cwd_rejects_non_native_context_cwd_without_fallback() {
-        let cwd = non_native_cwd();
-        let policy = restricted_policy(vec![special_entry(
-            FileSystemSpecialPath::project_roots(/*subpath*/ None),
-            FileSystemAccessMode::Write,
-        )]);
-        let sandbox_context = sandbox_context_with_cwd(&policy, cwd.clone());
-
-        let err = sandbox_cwd(&sandbox_context).expect_err("non-native cwd should be rejected");
-
-        assert_eq!(
-            err,
+            error,
             crate::rpc::invalid_request(format!(
                 "'{cwd}' is invalid on '{}'",
                 std::env::consts::OS
@@ -876,7 +546,6 @@ mod tests {
     }
 
     /// Removing the selected directory must not change permission anchoring or prevent launch.
-    /// （对位 codex 841b5490b2 `sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd`）
     #[test]
     fn sandbox_exec_request_uses_filesystem_root_and_preserves_policy_cwd() {
         let executor_self_exe = std::env::current_exe().expect("current exe");
@@ -891,7 +560,6 @@ mod tests {
             FileSystemSpecialPath::Root,
             FileSystemAccessMode::Read,
         )]);
-        // 对位 codex 622e9e3696：覆盖决策从上下文传播到执行请求
         let mut sandbox_context =
             sandbox_context_with_cwd(&policy, PathUri::from_abs_path(&selected_cwd));
         sandbox_context.sandbox_override = SandboxOverride::EscalatedSandboxWithRestrictions;
@@ -904,7 +572,7 @@ mod tests {
         selected.close().expect("remove selected directory");
 
         let request = runner
-            .prepare_command(&sandbox_context)
+            .sandbox_command(&sandbox_context)
             .expect("sandbox command");
 
         assert_eq!(
@@ -921,61 +589,7 @@ mod tests {
         );
     }
 
-    /// Tilde patterns stay home-relative when Windows sandbox commands start at another cwd.
-    /// （对位 codex 841b5490b2 `windows_cwd_relative_denial_binding_keeps_tilde_patterns_home_relative`）
-    #[test]
-    fn windows_cwd_relative_denial_binding_keeps_tilde_patterns_home_relative() {
-        let cwd = PathUri::parse("file:///C:/policy/checkout").expect("Windows policy cwd");
-        let mut policy = restricted_policy(
-            [
-                "~",
-                "~/",
-                r"~\",
-                "~/private/*.env",
-                r"~\private\*.env",
-                "hidden/*.env",
-                "~someone/private",
-                "D:/absolute/*.env",
-            ]
-            .into_iter()
-            .map(|pattern| {
-                FileSystemSandboxEntry::new(
-                    FileSystemPath::GlobPattern {
-                        pattern: pattern.to_string(),
-                    },
-                    FileSystemAccessMode::Deny,
-                )
-            })
-            .collect(),
-        );
-
-        bind_windows_cwd_relative_deny_read_globs(&mut policy, &cwd).expect("bind Windows policy");
-
-        let patterns = policy
-            .entries
-            .into_iter()
-            .filter_map(|entry| match entry.path {
-                FileSystemPath::GlobPattern { pattern } => Some(pattern),
-                FileSystemPath::Path { .. } | FileSystemPath::Special { .. } => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            patterns,
-            [
-                "~",
-                "~/",
-                r"~\",
-                "~/private/*.env",
-                r"~\private\*.env",
-                r"C:\policy\checkout\hidden\*.env",
-                r"C:\policy\checkout\~someone\private",
-                "D:/absolute/*.env",
-            ]
-        );
-    }
-
     /// Windows wrapper policy checks must keep cwd-relative denials anchored to the selection.
-    /// （对位 codex 841b5490b2 `sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd`）
     #[cfg(windows)]
     #[test]
     fn sandbox_exec_request_binds_windows_relative_globs_to_policy_cwd() {
@@ -1011,90 +625,206 @@ mod tests {
         selected.close().expect("remove selected directory");
 
         let request = runner
-            .prepare_command(&sandbox_context)
+            .sandbox_command(&sandbox_context)
             .expect("sandbox command");
 
         assert_eq!(
+            request.sandbox,
+            nova_exec_server_sandboxing::SandboxType::None
+        );
+        assert_eq!(request.command[1], "--run-as-windows-sandbox");
+        assert!(
             request
-                .permission_profile
+                .command
+                .iter()
+                .any(|arg| arg == "--preserve-proxy-settings")
+        );
+        assert_eq!(
+            request
+                .command
+                .windows(2)
+                .filter(|args| args[0] == "--workspace-root")
+                .map(|args| std::path::Path::new(&args[1]))
+                .collect::<Vec<_>>(),
+            [selected_cwd.as_path()],
+        );
+        let profile = request
+            .command
+            .windows(2)
+            .find(|args| args[0] == "--permission-profile")
+            .expect("serialized helper policy");
+        assert_eq!(
+            serde_json::from_str::<PermissionProfile>(&profile[1])
+                .expect("decode helper policy")
                 .file_system_sandbox_policy()
                 .entries
                 .into_iter()
-                .find(|entry| { matches!(entry.path, FileSystemPath::GlobPattern { .. }) }),
-            Some(FileSystemSandboxEntry::new(
+                .filter(|entry| matches!(entry.path, FileSystemPath::GlobPattern { .. }))
+                .collect::<Vec<_>>(),
+            [FileSystemSandboxEntry::new(
                 FileSystemPath::GlobPattern {
-                    pattern: absolute_pattern
+                    pattern: absolute_pattern,
                 },
                 FileSystemAccessMode::Deny,
-            ))
+            )]
         );
     }
 
+    #[cfg(windows)]
     #[test]
-    fn helper_permissions_include_only_the_helper_executable() {
-        let executor_self_exe = std::env::current_exe().expect("current exe");
+    fn windows_helper_binds_executable_and_workspace_grants() {
+        const CHILD: &str = "CODEX_TEST_WINDOWS_HELPER_GRANTS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Preparing the token wrapper persists capability SIDs under CODEX_HOME.
+            let home = tempfile::tempdir().expect("isolated Codex home");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "fs_sandbox::tests::windows_helper_binds_executable_and_workspace_grants",
+                ])
+                .env(CHILD, "1")
+                .env("CODEX_HOME", home.path())
+                .output()
+                .expect("run isolated Windows helper test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated helper test: {output:?}"
+            );
+            return;
+        }
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let other = tempfile::tempdir().expect("other workspace");
+        let roots = [workspace.path(), other.path()].map(|path| {
+            AbsolutePathBuf::from_absolute_path(path.canonicalize().expect("canonical workspace"))
+                .expect("absolute workspace")
+        });
+        let drive = roots[0].ancestors().last().expect("workspace drive");
+        // An unused drive also avoids resolving a mapped drive back into the workspace.
+        let helper = ('D'..='Z')
+            .rev()
+            .map(|letter| std::path::PathBuf::from(format!(r"{letter}:\")))
+            .find(|root| !root.exists())
+            .expect("unused drive for the helper policy")
+            .join(r"codex-test-runtime\helper.exe");
+        let helper = AbsolutePathBuf::from_absolute_path(helper).expect("helper");
+        let helper_dir = helper.parent().expect("helper directory");
         let runtime_paths = ExecServerRuntimePaths::new(
-            executor_self_exe,
+            helper.to_path_buf(),
             /*executor_linux_sandbox_exe*/ None,
         )
         .expect("runtime paths");
-        let cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
-            .expect("absolute cwd");
-        let mut policy = restricted_policy(Vec::new());
-        let parent = runtime_paths
-            .executor_self_exe
-            .parent()
-            .expect("current exe parent");
-        let sibling = parent.join("credentials.json");
-
-        add_helper_runtime_permissions(
-            &mut policy,
-            &helper_read_roots(&runtime_paths),
-            cwd.as_path(),
-        );
-
-        assert!(policy.can_read_local_path_with_cwd(
-            runtime_paths.executor_self_exe.as_path(),
-            cwd.as_path()
-        ));
-        assert!(!policy.can_read_local_path_with_cwd(parent.as_path(), cwd.as_path()));
-        assert!(!policy.can_read_local_path_with_cwd(sibling.as_path(), cwd.as_path()));
+        let runner = FileSystemSandboxRunner {
+            runtime_paths,
+            helper_env: HashMap::new(),
+        };
+        let policy = restricted_policy(vec![
+            special_entry(FileSystemSpecialPath::Root, FileSystemAccessMode::Read),
+            special_entry(
+                FileSystemSpecialPath::project_roots(/*subpath*/ None),
+                FileSystemAccessMode::Write,
+            ),
+        ]);
+        for (grants, policy_cwd, wrapper_roots, writable) in [
+            (&roots[..], &roots[0], &roots[..], [true, true]),
+            // The wrapper encodes the command's drive root when no write roots were granted.
+            (
+                &roots[..0],
+                &roots[0],
+                std::slice::from_ref(&drive),
+                [false, false],
+            ),
+            (&roots[1..], &roots[1], &roots[1..], [false, true]),
+        ] {
+            let sandbox = crate::FileSystemSandboxContext {
+                workspace_roots: grants.iter().map(PathUri::from_abs_path).collect(),
+                windows_sandbox_selection:
+                    nova_exec_server_file_system::WindowsSandboxSelection::RestrictedToken,
+                ..sandbox_context_with_cwd(&policy, PathUri::from_abs_path(policy_cwd))
+            };
+            let request = runner
+                .sandbox_command(&sandbox)
+                .expect("prepare Windows helper");
+            let args = &request.command;
+            assert_eq!(
+                args.windows(2)
+                    .filter(|pair| pair[0] == "--workspace-root")
+                    .map(|pair| std::path::Path::new(&pair[1]))
+                    .collect::<Vec<_>>(),
+                wrapper_roots
+                    .iter()
+                    .map(AbsolutePathBuf::as_path)
+                    .collect::<Vec<_>>()
+            );
+            let profile = args
+                .windows(2)
+                .find(|pair| pair[0] == "--permission-profile")
+                .expect("serialized helper policy");
+            let profile: PermissionProfile =
+                serde_json::from_str(&profile[1]).expect("helper policy");
+            let fs = profile.file_system_sandbox_policy();
+            assert_eq!(
+                roots
+                    .each_ref()
+                    .map(|root| fs.can_write_local_path_with_cwd(root, policy_cwd)),
+                writable
+            );
+            assert_eq!(
+                fs.resolve_access_for_local_path_with_cwd(&helper, policy_cwd),
+                FileSystemAccessMode::Read
+            );
+            assert!(!fs.can_read_local_path_with_cwd(&helper_dir, policy_cwd));
+            assert!(
+                !fs.can_read_local_path_with_cwd(&helper_dir.join("credentials.json"), policy_cwd)
+            );
+        }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn helper_permissions_include_only_linux_sandbox_alias_executable() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let executor_self_exe = root.path().join("bin").join("nova-exec-server");
-        let executor_linux_sandbox_exe = root.path().join("aliases").join("nova-linux-sandbox");
-        let runtime_paths =
-            ExecServerRuntimePaths::new(executor_self_exe, Some(executor_linux_sandbox_exe))
-                .expect("runtime paths");
-        let cwd = AbsolutePathBuf::from_absolute_path(std::env::temp_dir().as_path())
+    fn helper_executable_reads_do_not_expand_workspace_or_network_access() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let cwd = AbsolutePathBuf::from_absolute_path(temp.path().canonicalize().expect("cwd"))
             .expect("absolute cwd");
-        let mut policy = restricted_policy(Vec::new());
-        let executor_parent = runtime_paths
-            .executor_self_exe
-            .parent()
-            .expect("executor parent");
-        let alias = runtime_paths
-            .executor_linux_sandbox_exe
-            .as_ref()
-            .expect("linux sandbox alias");
-        let alias_parent = alias.parent().expect("alias parent");
-
-        add_helper_runtime_permissions(
-            &mut policy,
-            &helper_read_roots(&runtime_paths),
-            cwd.as_path(),
+        let helper = cwd.join("bin/codex");
+        let linux_helper = cwd.join("aliases/codex-linux-sandbox");
+        let paths =
+            ExecServerRuntimePaths::new(helper.to_path_buf(), Some(linux_helper.to_path_buf()))
+                .expect("runtime paths");
+        let policy = restricted_policy(vec![special_entry(
+            FileSystemSpecialPath::project_roots(/*subpath*/ None),
+            FileSystemAccessMode::Write,
+        )]);
+        let permissions =
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Enabled);
+        let mut sandbox = crate::FileSystemSandboxContext::from_permission_profile(
+            permissions,
+            PathUri::from_abs_path(&cwd),
         );
+        let runner = FileSystemSandboxRunner::new(paths);
+        let workspace = cwd.join("workspace");
 
-        assert!(policy.can_read_local_path_with_cwd(
-            runtime_paths.executor_self_exe.as_path(),
-            cwd.as_path()
-        ));
-        assert!(policy.can_read_local_path_with_cwd(alias.as_path(), cwd.as_path()));
-        assert!(!policy.can_read_local_path_with_cwd(executor_parent.as_path(), cwd.as_path()));
-        assert!(!policy.can_read_local_path_with_cwd(alias_parent.as_path(), cwd.as_path()));
+        for roots in [vec![PathUri::from_abs_path(&workspace)], Vec::new()] {
+            let expect_workspace_write = !roots.is_empty();
+            sandbox.workspace_roots = roots;
+            let command = runner.sandbox_command(&sandbox).expect("sandbox command");
+            let (policy, network) = command.permission_profile.to_runtime_permissions();
+
+            assert_eq!(network, NetworkSandboxPolicy::Restricted);
+            assert!(policy.include_platform_defaults());
+            assert_eq!(
+                policy.can_write_local_path_with_cwd(&workspace, &cwd),
+                expect_workspace_write
+            );
+            assert!(!policy.can_write_local_path_with_cwd(&cwd, &cwd));
+            for executable in [&helper, &linux_helper] {
+                let sibling = executable.parent().unwrap().join("credentials.json");
+                assert!(policy.can_read_local_path_with_cwd(executable, &cwd));
+                assert!(!policy.can_write_local_path_with_cwd(executable, &cwd));
+                assert!(!policy.can_read_local_path_with_cwd(&sibling, &cwd));
+            }
+        }
     }
 
     fn restricted_policy(entries: Vec<FileSystemSandboxEntry>) -> FileSystemSandboxPolicy {
@@ -1111,18 +841,9 @@ mod tests {
         )
     }
 
-    fn non_native_cwd() -> PathUri {
-        #[cfg(unix)]
-        let uri = "file://server/share/checkout";
-        #[cfg(windows)]
-        let uri = "file:///usr/local/checkout";
-
-        PathUri::parse(uri).expect("non-native cwd URI")
-    }
-
     fn path_entry(path: AbsolutePathBuf, access: FileSystemAccessMode) -> FileSystemSandboxEntry {
         FileSystemSandboxEntry {
-            path: FileSystemPath::Path { path: path.into() },
+            path: path.into(),
             access,
             missing_path_behavior: None,
         }

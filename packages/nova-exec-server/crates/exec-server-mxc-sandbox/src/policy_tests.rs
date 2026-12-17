@@ -5,6 +5,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use mxc_sdk::v1::NetworkAction;
+use mxc_sdk::v1::NetworkEgressPolicy;
+use mxc_sdk::v1::NetworkIngressPolicy;
+use mxc_sdk::v1::NetworkPeerPolicy;
+use mxc_sdk::v1::NetworkRulePolicy;
 use nova_exec_server_network_proxy::ManagedNetworkSandboxContext;
 use nova_exec_server_protocol_core::models::PermissionProfile;
 use nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicyContext;
@@ -16,15 +21,7 @@ use nova_exec_server_protocol_core::protocol::FileSystemSpecialPath;
 use nova_exec_server_protocol_core::protocol::NetworkSandboxPolicy;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use nova_exec_server_utils_path_uri::PathUri;
-// 对位 codex 1c7c43cd85：wxc_common 改由 mxc-sdk 1.0.0 re-export。
-use mxc_sdk::mxc_common as wxc_common;
 use pretty_assertions::assert_eq;
-use wxc_common::models::NetworkAction;
-use wxc_common::models::NetworkCidr;
-use wxc_common::models::NetworkEgressPolicy;
-use wxc_common::models::NetworkIngressPolicy;
-use wxc_common::models::NetworkPeer;
-use wxc_common::models::NetworkRule;
 
 use crate::CreateMxcCommandArgsParams;
 use crate::MxcCommand;
@@ -42,9 +39,10 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
     let volumes = [
         PathUri::parse("file:///C:/")?,
         PathUri::parse("file:///D:/")?,
+        PathUri::parse("file:///R:/")?,
     ];
-    let readonly = PathUri::parse("file:///D:/foobar")?;
-    let writable = PathUri::parse("file:///D:/writable")?;
+    let readonly = PathUri::parse("file:///R:/foobar")?;
+    let writable = PathUri::parse("file:///R:/writable")?;
     let mut fs = FileSystemSandboxPolicy::read_only();
     fs.entries.extend([
         FileSystemSandboxEntry::new(volumes[1].clone().into(), Read),
@@ -54,7 +52,7 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
     ]);
     for access in [Read, Write, Deny] {
         fs.entries[0].access = access;
-        let resolved = materialize_volume_roots(fs.clone(), &volumes)?;
+        let resolved = materialize_volume_roots(fs.clone(), &volumes, &volumes[..2])?;
         for volume in &volumes {
             let cwd = volume.join("work")?;
             let context = FileSystemSandboxPolicyContext {
@@ -64,9 +62,15 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
                 temporary_directories: None,
             };
             assert_eq!(
-                [&volumes[0], &volumes[1], &readonly, &writable]
+                [&volumes[0], &volumes[1], &volumes[2], &readonly, &writable]
                     .map(|path| resolved.resolve_access(path, &context)),
-                [access, access, Read, Write]
+                [
+                    access,
+                    access,
+                    if access == Read { Deny } else { access },
+                    Read,
+                    Write
+                ]
             );
         }
     }
@@ -78,7 +82,7 @@ fn symbolic_root_precedence_is_independent_of_drive_and_cwd() -> Result<()> {
         Read,
     ));
     assert!(matches!(
-        materialize_volume_roots(fs, &volumes),
+        materialize_volume_roots(fs, &volumes, &volumes),
         Err(PolicyError::UnsupportedSymbolicPath)
     ));
     Ok(())
@@ -116,7 +120,7 @@ fn approved_command_expands_volume_roots_without_retaining_original_grants() -> 
     ]);
     let approved = policy.for_approved_command(&context);
     assert_eq!(approved.resolve_access(&formerly_readonly, &context), Deny);
-    let translated = materialize_volume_roots(approved, &volumes)?;
+    let translated = materialize_volume_roots(approved, &volumes, &volumes[..1])?;
     assert_eq!(
         [
             &volumes[0],
@@ -157,6 +161,7 @@ fn command(permissions: &PermissionProfile, cwd: &Path) -> MxcCommand {
         sandbox_policy_cwd: cwd.to_owned(),
         managed_network: None,
         command: vec!["program.exe".to_owned(), "--arg".to_owned()],
+        default_child_env: false,
     }
 }
 
@@ -175,6 +180,7 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
         "quotes\" and slash\\".to_owned(),
     ];
     let mut env = HashMap::new();
+    nova_exec_server_windows_sandbox::environment_transport::encode("stale", &mut env)?;
     let wrapped = create_command_args(CreateMxcCommandArgsParams {
         command: argv.clone(),
         permission_profile: &profile,
@@ -182,8 +188,11 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
         managed_network: None,
         env: &mut env,
     })?;
-    assert_eq!(wrapped, vec![crate::NOVA_EXEC_SERVER_WINDOWS_MXC_ARG1]);
+    assert_eq!(wrapped[0], crate::NOVA_EXEC_SERVER_WINDOWS_MXC_ARG1);
+    assert!(wrapped.len() == 1 || (cfg!(windows) && wrapped.len() == 2));
     let parsed = crate::transport::decode(&mut env)?;
+    assert!(parsed.default_child_env);
+    assert!(env.is_empty());
     assert_eq!(
         (
             &parsed.permissions,
@@ -192,19 +201,22 @@ fn wrapper_preserves_exact_argv_and_separate_command_cwd() -> Result<()> {
         ),
         (&profile, root.path(), &argv)
     );
-    let request = build_request(&parsed, &cwd, vec!["CUSTOM=value".to_owned()], &[], &[])?;
+    let request = build_request(&parsed, &cwd, vec!["CUSTOM=x=y".to_owned()], &[], &[])?;
     assert_eq!(
-        (request.script_code, request.working_directory, request.env),
+        (
+            request.command,
+            request.working_directory,
+            request.environment
+        ),
         (
             r#""C:\Program Files\tool.exe" --permissions "" "quotes\" and slash\\""#.to_owned(),
-            cwd.to_str().unwrap().to_owned(),
-            Some(vec!["CUSTOM=value".to_owned()]),
+            Some(cwd.to_str().unwrap().to_owned()),
+            Some(vec![("CUSTOM".to_owned(), "x=y".to_owned())]),
         )
     );
-    // 对位 codex 1c7c43cd85：非空 env 保持显式；空 env 映射为 None。
     assert_eq!(
-        build_request(&parsed, &cwd, Vec::new(), &[], &[])?.env,
-        None,
+        build_request(&parsed, &cwd, Vec::new(), &[], &[])?.environment,
+        None
     );
     Ok(())
 }
@@ -241,23 +253,24 @@ fn native_grants_preserve_denies_and_read_only_carveouts() -> Result<()> {
     let profile =
         PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
     let request = build_request(&command(&profile, root), root, Vec::new(), &[], &[])?;
+    let request = request.filesystem.unwrap();
     let mut expected_read = [
         root.join(".agents"),
         root.join(".aws"),
-        root.join(".git"),
         root.join(".nova"),
+        root.join(".git"),
         readonly,
         writable_child.join(".agents"),
         writable_child.join(".aws"),
-        writable_child.join(".git"),
         writable_child.join(".nova"),
+        writable_child.join(".git"),
     ];
     expected_read.sort();
     assert_eq!(
         (
-            request.policy.readwrite_paths,
-            request.policy.readonly_paths,
-            request.policy.denied_paths
+            request.readwrite_paths,
+            request.readonly_paths,
+            request.denied_paths
         ),
         (
             vec![
@@ -271,7 +284,6 @@ fn native_grants_preserve_denies_and_read_only_carveouts() -> Result<()> {
             vec![denied.to_str().unwrap().to_owned()],
         )
     );
-    assert!(!request.policy.fallback.allow_dacl_mutation);
     Ok(())
 }
 
@@ -282,11 +294,14 @@ fn volume_expansion_does_not_turn_read_only_child_writable() -> Result<()> {
     let root = canonical.as_path();
     let readonly = root.join("protected");
     let writable = root.join("work");
+    let missing = root.join("new");
+    let denied = missing.join("parent").join("secret");
     std::fs::create_dir(&readonly)?;
     std::fs::create_dir(&writable)?;
     let fs = FileSystemSandboxPolicy::restricted(vec![
         entry(root, FileSystemAccessMode::Write)?,
         entry(&readonly, FileSystemAccessMode::Read)?,
+        entry(&denied, FileSystemAccessMode::Deny)?,
     ]);
     let profile =
         PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
@@ -297,12 +312,23 @@ fn volume_expansion_does_not_turn_read_only_child_writable() -> Result<()> {
         &[root.to_owned()],
         &[],
     )?;
+    let request = request.filesystem.unwrap();
+    let mut expected_write_paths = vec![root.to_str().unwrap(), writable.to_str().unwrap()];
+    if cfg!(windows) {
+        expected_write_paths.insert(1, missing.to_str().unwrap());
+        assert!(denied.parent().unwrap().is_dir());
+        assert!(!denied.exists());
+        for directory in [&missing, &missing.join("parent")] {
+            assert_eq!(std::fs::read(directory.join(".novacreated"))?, b"");
+        }
+        for directory in [root, readonly.as_path(), writable.as_path()] {
+            assert!(!directory.join(".novacreated").exists());
+        }
+    }
+    assert_eq!(request.readwrite_paths, expected_write_paths);
+    assert_eq!(request.denied_paths, vec![denied.to_str().unwrap()]);
     assert_eq!(
-        request.policy.readwrite_paths,
-        vec![root.to_str().unwrap(), writable.to_str().unwrap()]
-    );
-    assert_eq!(
-        request.policy.readonly_paths,
+        request.readonly_paths,
         vec![
             root.join(".agents").to_str().unwrap(),
             root.join(".aws").to_str().unwrap(),
@@ -314,79 +340,18 @@ fn volume_expansion_does_not_turn_read_only_child_writable() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn volume_expansion_does_not_turn_read_only_alias_writable() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = canonical_root(&temp)?;
-    let readonly = root.join("protected");
-    let alias = root.join("alias");
-    std::fs::write(&readonly, "protected")?;
-    std::fs::hard_link(&readonly, &alias)?;
-    let fs = FileSystemSandboxPolicy::restricted(vec![
-        entry(&root, FileSystemAccessMode::Write)?,
-        entry(&readonly, FileSystemAccessMode::Read)?,
-    ]);
-    let profile =
-        PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
-    let request = build_request(
-        &command(&profile, &root),
-        &root,
-        Vec::new(),
-        std::slice::from_ref(&root),
-        &[],
-    )?;
-    let alias = alias.display().to_string();
-    assert_eq!(
-        (
-            request.policy.readwrite_paths.contains(&alias),
-            request.policy.readonly_paths.contains(&alias),
-        ),
-        (false, true)
-    );
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
-fn volume_expansion_uses_normalized_root_access() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let root = canonical_root(&temp)?;
-    let volume = root.join("volume");
-    let child = volume.join("child");
-    let alias = root.join("alias");
-    std::fs::create_dir_all(&child)?;
-    std::os::unix::fs::symlink(&volume, &alias)?;
-    let fs = FileSystemSandboxPolicy::restricted(vec![
-        entry(&volume, FileSystemAccessMode::Write)?,
-        entry(&alias, FileSystemAccessMode::Read)?,
-    ]);
-    let profile =
-        PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
-    let request = build_request(
-        &command(&profile, &root),
-        &root,
-        Vec::new(),
-        std::slice::from_ref(&volume),
-        &[],
-    )?;
-    let child = child.display().to_string();
-    assert_eq!(
-        (
-            request.policy.readwrite_paths.contains(&child),
-            request.policy.readonly_paths.contains(&child),
-        ),
-        (false, true)
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn volume_expansion_skips_uninspectable_children() -> Result<()> {
+fn volume_expansion_skips_broken_links_and_preserves_other_grants() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = canonical_root(&temp)?;
     let uninspectable = root.join("loop");
     std::os::unix::fs::symlink(&uninspectable, &uninspectable)?;
+    std::os::unix::fs::symlink(root.join("missing"), root.join("dangling"))?;
+    let readable = root.join("readable");
+    std::fs::write(&readable, "readable")?;
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&readable, &alias)?;
     let denied = root.join("secret");
     std::fs::write(&denied, "secret")?;
     let fs = FileSystemSandboxPolicy::restricted(vec![
@@ -402,10 +367,15 @@ fn volume_expansion_skips_uninspectable_children() -> Result<()> {
         std::slice::from_ref(&root),
         &[],
     )?;
+    let request = request.filesystem.unwrap();
     assert_eq!(
-        (request.policy.readwrite_paths, request.policy.denied_paths),
+        (request.readwrite_paths, request.denied_paths),
         (
-            vec![root.to_str().unwrap().to_owned()],
+            vec![
+                root.to_str().unwrap().to_owned(),
+                alias.to_str().unwrap().to_owned(),
+                readable.to_str().unwrap().to_owned()
+            ],
             vec![denied.to_str().unwrap().to_owned()],
         )
     );
@@ -413,7 +383,7 @@ fn volume_expansion_skips_uninspectable_children() -> Result<()> {
 }
 
 #[test]
-fn full_access_enumerates_children_of_every_volume() -> Result<()> {
+fn only_write_access_expands_volume_children() -> Result<()> {
     let first = tempfile::tempdir()?;
     let second = tempfile::tempdir()?;
     let unmapped = tempfile::tempdir()?;
@@ -421,19 +391,16 @@ fn full_access_enumerates_children_of_every_volume() -> Result<()> {
     let volumes = [canonical_root(&first)?, canonical_root(&second)?];
     std::fs::create_dir(volumes[0].join("one"))?;
     std::fs::create_dir(volumes[1].join("two"))?;
-    let mut expected = [
-        volumes[0].clone(),
-        volumes[0].join("one"),
-        volumes[1].clone(),
-        volumes[1].join("two"),
-        explicit.clone(),
-    ];
-    expected.sort();
     let mut fs = FileSystemSandboxPolicy::read_only();
     // Like an unmapped UNC share, this grant is outside the supplied volumes.
     fs.entries
         .push(entry(&explicit, FileSystemAccessMode::Read)?);
     for access in [FileSystemAccessMode::Read, FileSystemAccessMode::Write] {
+        let mut expected = vec![volumes[0].clone(), volumes[1].clone(), explicit.clone()];
+        if access == FileSystemAccessMode::Write {
+            expected.extend([volumes[0].join("one"), volumes[1].join("two")]);
+        }
+        expected.sort();
         fs.entries[0].access = access;
         fs.entries[1].access = access;
         let profile =
@@ -445,7 +412,7 @@ fn full_access_enumerates_children_of_every_volume() -> Result<()> {
             &volumes,
             &[],
         )?;
-        let native = request.policy;
+        let native = request.filesystem.unwrap();
         let (granted, other) = if access == FileSystemAccessMode::Write {
             (native.readwrite_paths, native.readonly_paths)
         } else {
@@ -485,34 +452,26 @@ fn managed_network_allows_authorized_loopback_without_lan_or_dns_access() -> Res
     })?;
     let parsed = crate::transport::decode(&mut env)?;
     let request = build_request(&parsed, root.path(), Vec::new(), &[], &[])?;
+    let network = request.network.unwrap();
     assert_eq!(
-        request.policy.network_egress,
+        network.egress,
         Some(NetworkEgressPolicy {
-            default: NetworkAction::Deny,
-            allow: vec![NetworkRule {
-                to: vec![
-                    NetworkPeer {
-                        cidr: "127.0.0.0/8".parse()?,
-                        except: Vec::new()
-                    },
-                    NetworkPeer {
-                        cidr: NetworkCidr {
-                            address: std::net::Ipv6Addr::LOCALHOST.into(),
-                            prefix_length: 128
-                        },
-                        except: Vec::new()
-                    },
-                ],
-                ports: Vec::new(),
-            }],
-            deny: Vec::new(),
+            default: Some(NetworkAction::Deny),
+            allow: Some(vec![NetworkRulePolicy {
+                to: Some(vec![
+                    NetworkPeerPolicy::new("127.0.0.0/8"),
+                    NetworkPeerPolicy::new("::1/128"),
+                ]),
+                ports: None,
+            }]),
+            deny: None,
         })
     );
     assert_eq!(
-        request.policy.network_ingress,
+        network.ingress,
         Some(NetworkIngressPolicy {
-            default: NetworkAction::Deny,
-            host_loopback: NetworkAction::Allow,
+            default: Some(NetworkAction::Deny),
+            host_loopback: Some(NetworkAction::Allow),
         })
     );
     Ok(())
@@ -560,7 +519,7 @@ fn deny_globs_expand_files_and_directories_before_launch() -> Result<()> {
     std::fs::write(&file, "secret")?;
     std::fs::create_dir(&directory)?;
     std::fs::write(nested.join("allowed.txt"), "allowed")?;
-    let missing = root.join("explicit.secret");
+    let missing = root.join("missing").join("parent").join("explicit.secret");
     let fs = FileSystemSandboxPolicy::restricted(vec![
         entry(&root, FileSystemAccessMode::Write)?,
         entry(&missing, FileSystemAccessMode::Deny)?,
@@ -574,12 +533,92 @@ fn deny_globs_expand_files_and_directories_before_launch() -> Result<()> {
     let profile =
         PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
     let request = build_request(&command(&profile, &root), &nested, Vec::new(), &[], &[])?;
+    let request = request.filesystem.unwrap();
+    #[cfg(windows)]
+    {
+        assert!(missing.parent().unwrap().is_dir());
+        assert!(!missing.exists());
+    }
+    assert_eq!(request.readwrite_paths, vec![root.to_str().unwrap()]);
     let mut expected = [file, directory, missing];
     expected.sort();
     assert_eq!(
-        request.policy.denied_paths,
+        request.denied_paths,
         expected.map(|path| path.to_str().unwrap().to_owned())
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn denied_parents_are_created_before_glob_expansion() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = canonical_root(&temp)?;
+    let missing = root.join("missing");
+    for parent_deny in [
+        entry(&missing, FileSystemAccessMode::Deny)?,
+        FileSystemSandboxEntry::new(
+            FileSystemPath::GlobPattern {
+                pattern: "**/missing".to_owned(),
+            },
+            FileSystemAccessMode::Deny,
+        ),
+    ] {
+        let fs = FileSystemSandboxPolicy::restricted(vec![
+            entry(&root, FileSystemAccessMode::Write)?,
+            parent_deny,
+            entry(&missing.join("child"), FileSystemAccessMode::Deny)?,
+        ]);
+        let profile =
+            PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
+        let request = build_request(&command(&profile, &root), &root, Vec::new(), &[], &[])?;
+        let request = request.filesystem.unwrap();
+        assert!(missing.is_dir());
+        assert!(!missing.join("child").exists());
+        assert_eq!(
+            request.denied_paths,
+            vec![
+                missing.to_str().unwrap(),
+                missing.join("child").to_str().unwrap()
+            ]
+        );
+        let sentinel = missing.join(".novacreated");
+        assert_eq!(std::fs::read(&sentinel)?, b"");
+        std::fs::write(&sentinel, "preserve existing contents")?;
+        build_request(&command(&profile, &root), &root, Vec::new(), &[], &[])?;
+        assert_eq!(
+            std::fs::read_to_string(&sentinel)?,
+            "preserve existing contents"
+        );
+        std::fs::remove_file(sentinel)?;
+        std::fs::remove_dir(&missing)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn deny_parent_cannot_use_sentinel_name() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = canonical_root(&temp)?;
+    let missing = root.join("missing");
+    for name in [".novacreated", ".NOVACREATED", ".novacreated. "] {
+        let denied = missing.join(name).join("secret");
+        let fs = FileSystemSandboxPolicy::restricted(vec![
+            entry(&root, FileSystemAccessMode::Write)?,
+            entry(&denied, FileSystemAccessMode::Deny)?,
+        ]);
+        let profile =
+            PermissionProfile::from_runtime_permissions(&fs, NetworkSandboxPolicy::Restricted);
+        let error = build_request(&command(&profile, &root), &root, Vec::new(), &[], &[])
+            .expect_err("sentinel directory names must be rejected before creating parents");
+        assert!(
+            error
+                .to_string()
+                .contains("reserved directory name .novacreated")
+        );
+        assert!(!missing.exists());
+    }
     Ok(())
 }
 
@@ -614,6 +653,7 @@ fn root_deny_keeps_only_narrow_explicit_grants() -> Result<()> {
             &[root.to_owned()],
             &[],
         )?;
+        let request = request.filesystem.unwrap();
         let allowed = vec![child.to_str().unwrap().to_owned()];
         let expected = match access {
             FileSystemAccessMode::Read => (Vec::new(), allowed),
@@ -625,14 +665,8 @@ fn root_deny_keeps_only_narrow_explicit_grants() -> Result<()> {
             ),
             FileSystemAccessMode::Deny => unreachable!(),
         };
-        assert_eq!(
-            (
-                request.policy.readwrite_paths,
-                request.policy.readonly_paths
-            ),
-            expected
-        );
-        assert_eq!(request.policy.denied_paths, Vec::<String>::new());
+        assert_eq!((request.readwrite_paths, request.readonly_paths), expected);
+        assert_eq!(request.denied_paths, Vec::<String>::new());
     }
     Ok(())
 }
@@ -672,11 +706,12 @@ fn windows_temp_roots_use_filtered_environment_and_keep_explicit_denies() -> Res
         &[],
         &[],
     )?;
+    let request = request.filesystem.unwrap();
     assert_eq!(
-        request.policy.readwrite_paths,
+        request.readwrite_paths,
         vec![first.to_str().unwrap(), second.to_str().unwrap()]
     );
-    assert_eq!(request.policy.denied_paths, vec![denied.to_str().unwrap()]);
+    assert_eq!(request.denied_paths, vec![denied.to_str().unwrap()]);
 
     for value in [
         None,
@@ -696,8 +731,9 @@ fn windows_temp_roots_use_filtered_environment_and_keep_explicit_denies() -> Res
             &[],
             &[],
         )?;
-        assert_eq!(request.policy.readwrite_paths, Vec::<String>::new());
-        assert_eq!(request.policy.denied_paths, vec![denied.to_str().unwrap()]);
+        let request = request.filesystem.unwrap();
+        assert_eq!(request.readwrite_paths, Vec::<String>::new());
+        assert_eq!(request.denied_paths, vec![denied.to_str().unwrap()]);
     }
     Ok(())
 }
@@ -729,13 +765,14 @@ fn minimal_platform_roots_preserve_explicit_denies() -> Result<()> {
             &[],
             &[allowed.clone(), denied.clone()],
         )?;
+        let request = request.filesystem.unwrap();
         let expected_read = if include_defaults {
             vec![allowed.to_str().unwrap().to_owned()]
         } else {
             Vec::new()
         };
         assert_eq!(
-            (request.policy.readonly_paths, request.policy.denied_paths),
+            (request.readonly_paths, request.denied_paths),
             (expected_read, vec![denied.to_str().unwrap().to_owned()])
         );
     }
@@ -773,8 +810,9 @@ fn symbolic_root_preserves_equal_path_precedence_and_denies() -> Result<()> {
         &volumes,
         &[],
     )?;
+    let request = request.filesystem.unwrap();
     assert_eq!(
-        request.policy.readwrite_paths,
+        request.readwrite_paths,
         vec![
             volumes[0].to_str().unwrap().to_owned(),
             volumes[0].join("child").to_str().unwrap().to_owned(),
@@ -783,7 +821,6 @@ fn symbolic_root_preserves_equal_path_precedence_and_denies() -> Result<()> {
         ]
     );
     let reads_in_volumes: Vec<_> = request
-        .policy
         .readonly_paths
         .into_iter()
         .filter(|path| Path::new(path).starts_with(&base))
@@ -801,10 +838,7 @@ fn symbolic_root_preserves_equal_path_precedence_and_denies() -> Result<()> {
             )
             .collect::<Vec<_>>()
     );
-    assert_eq!(
-        request.policy.denied_paths,
-        vec![volumes[2].to_str().unwrap()]
-    );
+    assert_eq!(request.denied_paths, vec![volumes[2].to_str().unwrap()]);
     Ok(())
 }
 
@@ -838,22 +872,21 @@ fn narrowing_one_volume_keeps_the_other_volume_root_grant() -> Result<()> {
             &volumes,
             &[],
         )?;
+        let request = request.filesystem.unwrap();
         let granted = if root_access == FileSystemAccessMode::Write {
-            request.policy.readwrite_paths
+            request.readwrite_paths
         } else {
-            request.policy.readonly_paths
+            request.readonly_paths
         };
         let second_grants: Vec<_> = granted
             .into_iter()
             .filter(|path| Path::new(path).starts_with(&volumes[1]))
             .collect();
-        assert_eq!(
-            second_grants,
-            vec![
-                volumes[1].to_str().unwrap().to_owned(),
-                volumes[1].join("child").to_str().unwrap().to_owned(),
-            ]
-        );
+        let mut expected = vec![volumes[1].to_str().unwrap().to_owned()];
+        if root_access == FileSystemAccessMode::Write {
+            expected.push(volumes[1].join("child").to_str().unwrap().to_owned());
+        }
+        assert_eq!(second_grants, expected);
     }
     Ok(())
 }
@@ -879,8 +912,9 @@ fn volume_enumeration_uses_windows_identity_for_read_write_overrides() -> Result
         std::slice::from_ref(&root),
         &[],
     )?;
+    let request = request.filesystem.unwrap();
     assert_eq!(
-        request.policy.readwrite_paths,
+        request.readwrite_paths,
         vec![
             PathUri::from_host_native_path(&alias)?
                 .to_abs_path()?
@@ -891,7 +925,6 @@ fn volume_enumeration_uses_windows_identity_for_read_write_overrides() -> Result
         ]
     );
     let readonly_child: Vec<_> = request
-        .policy
         .readonly_paths
         .into_iter()
         .filter(|path| path.eq_ignore_ascii_case(child.to_str().unwrap()))

@@ -32,13 +32,19 @@ pub fn current_span_w3c_trace_context() -> Option<W3cTraceContext> {
 }
 
 pub fn span_w3c_trace_context(span: &Span) -> Option<W3cTraceContext> {
-    let context = span.context();
+    w3c_trace_context_from_context(&span.context())
+}
+
+/// Serializes a valid OpenTelemetry context into a W3C trace carrier.
+/// （对位 codex 0.172 otel/trace_context.rs：context→W3C 的公共出口——
+/// http/request 的 trace fallback 需要经 OTel context 往返校验。）
+pub fn w3c_trace_context_from_context(context: &Context) -> Option<W3cTraceContext> {
     if !context.span().span_context().is_valid() {
         return None;
     }
 
     let mut headers = HashMap::new();
-    TraceContextPropagator::new().inject_context(&context, &mut headers);
+    TraceContextPropagator::new().inject_context(context, &mut headers);
     let tracestate = headers.remove("tracestate");
     let configured_tracestate_guard = tracestate_entries()
         .read()

@@ -1,5 +1,4 @@
 //! Check TLS trust-service access in applied Seatbelt policies without external network dependencies.
-//! （对位 codex 228ae3da8d `sandboxing/src/seatbelt_tls_tests.rs`）
 
 #![cfg(target_os = "macos")]
 
@@ -16,9 +15,9 @@ use std::net::TcpStream;
 use std::process::Command;
 use std::time::Duration;
 
-const EXPECTATION_ENV: &str = "NOVA_SEATBELT_TLS_EXPECTATION";
-const PROXY_ADDRESS_ENV: &str = "NOVA_SEATBELT_TLS_PROXY_ADDRESS";
-const OTHER_ADDRESS_ENV: &str = "NOVA_SEATBELT_TLS_OTHER_ADDRESS";
+const EXPECTATION_ENV: &str = "CODEX_SEATBELT_TLS_EXPECTATION";
+const PROXY_ADDRESS_ENV: &str = "CODEX_SEATBELT_TLS_PROXY_ADDRESS";
+const OTHER_ADDRESS_ENV: &str = "CODEX_SEATBELT_TLS_OTHER_ADDRESS";
 const SANDBOX_FILTER_GLOBAL_NAME: libc::c_int = 2;
 
 // These symbols are exported by libSystem, which Rust already links on macOS.
@@ -156,8 +155,6 @@ fn trust_evaluation_agent_access_follows_network_policy() {
             sandbox_policy_cwd: workspace.path(),
             enforce_managed_network: managed_network.is_some(),
             managed_network,
-            environment_id: None,
-            network: None,
             extra_allow_unix_sockets: extra_unix_sockets,
         })
         .expect("generated Seatbelt arguments");

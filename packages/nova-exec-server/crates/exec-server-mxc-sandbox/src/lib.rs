@@ -2,6 +2,8 @@
 //! a usable process security environment and never enters MXC's ACL fallbacks.
 
 #[cfg(windows)]
+mod availability;
+#[cfg(windows)]
 mod native;
 #[cfg(any(windows, test))]
 mod policy;
@@ -18,6 +20,10 @@ use anyhow::Result;
 use anyhow::ensure;
 use nova_exec_server_network_proxy::ManagedNetworkSandboxContext;
 use nova_exec_server_protocol_core::models::PermissionProfile;
+use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
+#[cfg(windows)]
+use nova_exec_server_utils_absolute_path::AbsolutePathBufGuard;
+use nova_exec_server_windows_sandbox::environment_transport;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -46,6 +52,8 @@ struct MxcCommand {
     sandbox_policy_cwd: PathBuf,
     managed_network: Option<ManagedNetworkSandboxContext>,
     command: Vec<String>,
+    #[serde(default)]
+    default_child_env: bool,
 }
 
 /// Inputs used to build an MXC helper invocation.
@@ -80,19 +88,35 @@ pub fn create_command_args(args: CreateMxcCommandArgsParams<'_>) -> Result<Vec<S
             sandbox_policy_cwd: sandbox_policy_cwd.to_owned(),
             managed_network: managed_network.cloned(),
             command,
+            default_child_env: env
+                .keys()
+                .all(|key| environment_transport::is_key(key.as_ref())),
         },
         env,
     )?;
-    Ok(vec![NOVA_EXEC_SERVER_WINDOWS_MXC_ARG1.to_owned()])
+    // The workload environment can omit or override the host's NOVA_EXEC_SERVER_HOME.
+    #[cfg(windows)]
+    let sandbox_home = match std::env::var("NOVA_EXEC_SERVER_HOME").as_deref() {
+        Ok(home) if !home.is_empty() => std::fs::canonicalize(home)
+            .ok()
+            .filter(|home| home.is_dir()),
+        _ => AbsolutePathBufGuard::home_directory().map(|home| home.join(".nova/exec-server")),
+    }
+    .and_then(|home| AbsolutePathBuf::from_absolute_path(home).ok());
+    #[cfg(not(windows))]
+    let sandbox_home: Option<AbsolutePathBuf> = None;
+    Ok(std::iter::once(NOVA_EXEC_SERVER_WINDOWS_MXC_ARG1)
+        .chain(sandbox_home.as_deref().and_then(Path::to_str))
+        .map(str::to_owned)
+        .collect())
 }
 
-/// Whether the executor exposes MXC's process security-environment API set.
+/// Whether the executor can create a native MXC process security environment.
 /// This deliberately excludes MXC's older AppContainer fallback backends.
 pub fn is_available() -> bool {
     #[cfg(windows)]
     {
-        // 对位 codex 1c7c43cd85：改用 SDK 缓存的 PSEC API-set 可用性检查。
-        mxc_sdk::process_container_common::base_container_runner::BaseContainerRunner::is_base_container_api_present()
+        availability::is_available()
     }
     #[cfg(not(windows))]
     {
@@ -100,18 +124,13 @@ pub fn is_available() -> bool {
     }
 }
 
-// 对位 codex 3342ee8c07：deny glob 扫描器常量转出口（供完整性清点引用）
-#[cfg(windows)]
-pub use nova_exec_server_windows_sandbox::GLOB_SCAN_PROGRAM;
-
 /// Resolve configured symbols and snapshot deny globs for policy inspection.
 /// Reuses MXC's resolution without adding native grants or protections.
-/// （对位 codex 3342ee8c07 `prepare_file_system_policy`）
 #[cfg(windows)]
 pub fn prepare_file_system_policy(
     policy: nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy,
     env: &HashMap<String, String>,
-    policy_cwd: &nova_exec_server_utils_absolute_path::AbsolutePathBuf,
+    policy_cwd: &AbsolutePathBuf,
     command_cwd: &Path,
 ) -> Result<nova_exec_server_protocol_core::permissions::FileSystemSandboxPolicy> {
     use nova_exec_server_utils_path_uri::PathUri;
@@ -121,31 +140,34 @@ pub fn prepare_file_system_policy(
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>();
     let mut policy = policy::materialize_temporary_paths(policy, &env_entries)?;
-    let denied = nova_exec_server_windows_sandbox::resolve_windows_deny_read_paths_in_environment(
-        &policy,
-        policy_cwd,
-        env,
-        command_cwd,
-    )
-    .map_err(anyhow::Error::msg)?;
+    let denied =
+        nova_exec_server_windows_sandbox::resolve_windows_deny_read_paths(&policy, policy_cwd)
+            .map_err(anyhow::Error::msg)?;
     policy = policy.with_expanded_deny_globs(denied);
     if policy.has_full_disk_write_access() {
         return Ok(policy);
     }
-    let volumes = windows::volume_roots(policy_cwd.as_path(), command_cwd)?
+    let volumes = windows::volume_roots(policy_cwd.as_path(), command_cwd)?;
+    let read_volumes = windows::implicit_read_roots(&volumes, policy_cwd.as_path(), command_cwd)?;
+    let volumes = volumes
         .into_iter()
         .map(PathUri::from_host_native_path)
         .collect::<std::io::Result<Vec<_>>>()?;
-    Ok(policy::materialize_volume_roots(policy, &volumes)?)
+    Ok(policy::materialize_volume_roots(
+        policy,
+        &volumes,
+        &read_volumes,
+    )?)
 }
 
-/// Entry point dispatched before ordinary nova CLI parsing.
+/// Entry point dispatched before ordinary Nova CLI parsing.
 pub fn run_main() -> ! {
     #[cfg(windows)]
     {
         match windows::run() {
             Ok(exit_code) => std::process::exit(exit_code),
             Err(error) => {
+                windows::log_launch(format_args!("launch failed: {error:#}"));
                 eprintln!("MXC launcher: {error:#}");
                 std::process::exit(1);
             }

@@ -1,4 +1,3 @@
-// 对位 codex 39f4277087 `linux-sandbox/src/wslg_tests.rs` 全文（无命名映射改动）
 use super::is_duplicate_root;
 use super::mount_identity;
 use pretty_assertions::assert_eq;

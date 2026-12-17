@@ -169,6 +169,9 @@ mod winutil;
 #[cfg(target_os = "windows")]
 mod workspace_acl;
 
+mod cmd_script;
+pub use cmd_script::cmd_script_command_line;
+
 mod deny_read_resolver;
 #[cfg(target_os = "windows")]
 mod uninstall_windows;
@@ -279,10 +282,8 @@ pub use conpty::spawn_conpty_process_as_user;
 pub use deny_read_acl::apply_deny_read_acls;
 #[cfg(target_os = "windows")]
 pub use deny_read_acl::plan_deny_read_acl_paths;
-pub use deny_read_resolver::GLOB_SCAN_PROGRAM;
+pub use deny_read_resolver::expand_windows_deny_read_paths;
 pub use deny_read_resolver::resolve_windows_deny_read_paths;
-// 对位 codex 3342ee8c07：显式环境/工作目录的 deny 解析变体
-pub use deny_read_resolver::resolve_windows_deny_read_paths_in_environment;
 #[cfg(target_os = "windows")]
 pub use deny_read_state::sync_persistent_deny_read_acls;
 #[cfg(target_os = "windows")]
@@ -348,9 +349,13 @@ pub use logging::current_log_file_path;
 #[cfg(target_os = "windows")]
 pub use logging::current_log_file_path_for_sandbox_home;
 #[cfg(target_os = "windows")]
+pub use logging::init_runtime_log;
+#[cfg(target_os = "windows")]
 pub use logging::log_file_path_for_utc_date;
 #[cfg(target_os = "windows")]
 pub use logging::log_note;
+#[cfg(target_os = "windows")]
+pub use logging::log_runtime_note;
 #[cfg(target_os = "windows")]
 pub use logging::log_writer;
 #[cfg(target_os = "windows")]
@@ -557,7 +562,7 @@ pub use winutil::to_wide;
 #[cfg(target_os = "windows")]
 pub use workspace_acl::is_command_cwd_root;
 #[cfg(target_os = "windows")]
-pub use wrapper::NOVA_EXEC_SERVER_WINDOWS_SANDBOX_ARG1;
+pub use wrapper::NOVA_WINDOWS_SANDBOX_ARG1;
 #[cfg(target_os = "windows")]
 pub use wrapper::create_windows_sandbox_command_args_for_permission_profile;
 #[cfg(target_os = "windows")]
@@ -609,6 +614,18 @@ mod windows_impl {
 
     type PipeHandles = ((HANDLE, HANDLE), (HANDLE, HANDLE), (HANDLE, HANDLE));
 
+    struct NonOwningPipeHandle(HANDLE);
+
+    // SAFETY: Pipe handles are opaque process-wide tokens that may be used from
+    // any thread. This wrapper does not own the handle or extend its lifetime.
+    unsafe impl Send for NonOwningPipeHandle {}
+
+    impl NonOwningPipeHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
     enum WaitOutcome {
         Exited,
         TimedOut,
@@ -654,12 +671,12 @@ mod windows_impl {
     }
 
     unsafe fn setup_stdio_pipes() -> io::Result<PipeHandles> {
-        let mut in_r: HANDLE = 0;
-        let mut in_w: HANDLE = 0;
-        let mut out_r: HANDLE = 0;
-        let mut out_w: HANDLE = 0;
-        let mut err_r: HANDLE = 0;
-        let mut err_w: HANDLE = 0;
+        let mut in_r: HANDLE = std::ptr::null_mut();
+        let mut in_w: HANDLE = std::ptr::null_mut();
+        let mut out_r: HANDLE = std::ptr::null_mut();
+        let mut out_w: HANDLE = std::ptr::null_mut();
+        let mut err_r: HANDLE = std::ptr::null_mut();
+        let mut err_w: HANDLE = std::ptr::null_mut();
         if CreatePipe(&mut in_r, &mut in_w, ptr::null_mut(), 0) == 0 {
             return Err(io::Error::from_raw_os_error(GetLastError() as i32));
         }
@@ -833,6 +850,8 @@ mod windows_impl {
 
         let (tx_out, rx_out) = std::sync::mpsc::channel::<Vec<u8>>();
         let (tx_err, rx_err) = std::sync::mpsc::channel::<Vec<u8>>();
+        let out_r = NonOwningPipeHandle(out_r);
+        let err_r = NonOwningPipeHandle(err_r);
         let t_out = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 8192];
@@ -840,7 +859,7 @@ mod windows_impl {
                 let mut read_bytes: u32 = 0;
                 let ok = unsafe {
                     windows_sys::Win32::Storage::FileSystem::ReadFile(
-                        out_r,
+                        out_r.raw(),
                         tmp.as_mut_ptr(),
                         tmp.len() as u32,
                         &mut read_bytes,
@@ -861,7 +880,7 @@ mod windows_impl {
                 let mut read_bytes: u32 = 0;
                 let ok = unsafe {
                     windows_sys::Win32::Storage::FileSystem::ReadFile(
-                        err_r,
+                        err_r.raw(),
                         tmp.as_mut_ptr(),
                         tmp.len() as u32,
                         &mut read_bytes,
@@ -911,10 +930,10 @@ mod windows_impl {
         }
 
         unsafe {
-            if pi.hThread != 0 {
+            if !pi.hThread.is_null() {
                 CloseHandle(pi.hThread);
             }
-            if pi.hProcess != 0 {
+            if !pi.hProcess.is_null() {
                 CloseHandle(pi.hProcess);
             }
             CloseHandle(security.h_token);

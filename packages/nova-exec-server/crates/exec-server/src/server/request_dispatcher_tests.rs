@@ -33,6 +33,13 @@ use super::RequestDispatcher;
 use super::RequestTaskResult;
 use crate::ExecServerRuntimePaths;
 use crate::connection::JsonRpcConnectionEvent;
+use crate::protocol::EXEC_WRITE_METHOD;
+use crate::protocol::FS_OPEN_METHOD;
+use crate::protocol::FS_WRITE_BLOCK_METHOD;
+use crate::protocol::FS_WRITE_FILE_METHOD;
+use crate::protocol::FsOpenMode;
+use crate::protocol::WireFsOpenParams;
+use crate::protocol::WriteParams;
 use crate::rpc::RpcNotificationSender;
 use crate::rpc::RpcRouter;
 use crate::rpc::RpcServerOutboundMessage;
@@ -368,14 +375,17 @@ async fn request_queue_waits_for_dispatcher_admission_before_recording_telemetry
     metrics.shutdown().expect("shutdown metrics");
 }
 
-struct RequestTelemetryFixture {
+struct DispatcherFixture {
     metrics: MetricsClient,
     dispatcher: RequestDispatcher,
     outgoing_rx: mpsc::Receiver<RpcServerOutboundMessage>,
     disconnected_tx: watch::Sender<bool>,
 }
 
-fn request_telemetry_fixture(router: RpcRouter<ExecServerHandler>) -> RequestTelemetryFixture {
+fn dispatcher_fixture(
+    router: RpcRouter<ExecServerHandler>,
+    mode: RequestDispatchMode,
+) -> DispatcherFixture {
     let metrics = MetricsClient::new(
         MetricsConfig::in_memory(
             "test",
@@ -408,9 +418,9 @@ fn request_telemetry_fixture(router: RpcRouter<ExecServerHandler>) -> RequestTel
         disconnected_rx,
         requests,
         telemetry,
-        RequestDispatchMode::Inline,
+        mode,
     );
-    RequestTelemetryFixture {
+    DispatcherFixture {
         metrics,
         dispatcher,
         outgoing_rx,
@@ -469,6 +479,115 @@ fn assert_request_completion(metrics: &MetricsClient, method: &str, result: &str
     })
 }
 
+/// 对位当前 codex：后续文件变更必须等待前一块写入，即使原调用方不再等待；
+/// 两个并发槽位下，排队写不能把第二个槽位也占住而阻塞读取。
+#[test_case::test_case(false; "named")]
+#[test_case::test_case(true; "positional")]
+#[tokio::test]
+async fn concurrent_dispatch_orders_file_mutations_without_blocking_reads(positional: bool) {
+    let mut router = RpcRouter::new();
+    let release = Arc::new(Notify::new());
+    let gate = Arc::clone(&release);
+    router.request(FS_WRITE_BLOCK_METHOD, move |_, _: ()| {
+        let gate = Arc::clone(&gate);
+        async move {
+            gate.notified().await;
+            Ok(())
+        }
+    });
+    router.request(FS_OPEN_METHOD, |_, _: WireFsOpenParams| async { Ok(()) });
+    router.request(FS_WRITE_FILE_METHOD, |_, _: ()| async { Ok(()) });
+    let open = |mode: FsOpenMode| {
+        Some(if positional {
+            serde_json::json!(["h", "file:///tmp/file", mode, null])
+        } else {
+            serde_json::json!({"handleId": "h", "path": "file:///tmp/file", "mode": mode})
+        })
+    };
+    let requests = [
+        (1, FS_WRITE_BLOCK_METHOD, None),
+        (2, FS_OPEN_METHOD, open(FsOpenMode::Replace)),
+        (3, FS_WRITE_FILE_METHOD, None),
+        (4, FS_OPEN_METHOD, open(FsOpenMode::Read)),
+    ];
+    assert_write_order(router, release, requests).await;
+}
+
+/// 对位当前 codex：stdin 管道写满时，只阻塞同一进程的后续块。
+#[tokio::test]
+async fn concurrent_dispatch_orders_stdin_writes_per_process() {
+    let mut router = RpcRouter::new();
+    let release = Arc::new(Notify::new());
+    let gate = Arc::clone(&release);
+    router.request(EXEC_WRITE_METHOD, move |_, params: WriteParams| {
+        let gate = Arc::clone(&gate);
+        async move {
+            if params.write_id == "first" {
+                gate.notified().await;
+            }
+            Ok(())
+        }
+    });
+    let requests = [
+        (
+            1,
+            serde_json::json!({"processId": "a", "chunk": "YQ==", "writeId": "first"}),
+        ),
+        (2, serde_json::json!(["a", "Yg==", "second"])),
+        (3, serde_json::json!(["a", "Yw==", "third"])),
+        (4, serde_json::json!(["b", "ZA==", "independent"])),
+    ]
+    .map(|(id, params)| (id, EXEC_WRITE_METHOD, Some(params)));
+    assert_write_order(router, release, requests).await;
+}
+
+// 两个槽位下，独立的第四个请求必须能越过三个有序写先完成。
+async fn assert_write_order(
+    router: RpcRouter<ExecServerHandler>,
+    release: Arc<Notify>,
+    requests: [(i64, &str, Option<serde_json::Value>); 4],
+) {
+    let mut fixture = dispatcher_fixture(router, "2".parse().expect("concurrent mode"));
+    fixture.dispatcher.initialized = true;
+    for (id, method, params) in requests {
+        let request = JSONRPCRequest {
+            id: RequestId::Integer(id),
+            method: method.to_string(),
+            params,
+            trace: None,
+        };
+        fixture
+            .dispatcher
+            .dispatch_request(request, tracing::Span::none(), Instant::now())
+            .await;
+    }
+
+    for id in [4, 1, 2, 3] {
+        let response = timeout(Duration::from_secs(1), fixture.outgoing_rx.recv())
+            .await
+            .expect("request should make progress");
+        assert_eq!(
+            response,
+            Some(RpcServerOutboundMessage::Response {
+                request_id: RequestId::Integer(id),
+                result: serde_json::Value::Null,
+            })
+        );
+        if id == 4 {
+            release.notify_one();
+        }
+    }
+
+    while fixture.dispatcher.has_tasks() {
+        assert!(matches!(
+            fixture.dispatcher.join_next().await,
+            RequestTaskResult::Completed
+        ));
+    }
+    let lanes = fixture.dispatcher.lanes.expect("concurrent lanes");
+    assert!(lanes.last_write.is_empty());
+}
+
 /// 合成的接收时间戳让派发前边界对每种结果都确定。
 /// （对位 codex 39f4277087 `total_duration_preserves_dispatch_duration_and_completion_results`）
 #[tokio::test]
@@ -493,7 +612,7 @@ async fn total_duration_preserves_dispatch_duration_and_completion_results() {
                 Err::<(), _>(invalid_request("synthetic route error".to_string()))
             },
         );
-        let mut fixture = request_telemetry_fixture(router);
+        let mut fixture = dispatcher_fixture(router, RequestDispatchMode::Inline);
         if close_response {
             fixture.outgoing_rx.close();
         }
@@ -541,7 +660,7 @@ async fn total_duration_records_disconnection_during_execution() {
             }
         },
     );
-    let mut fixture = request_telemetry_fixture(router);
+    let mut fixture = dispatcher_fixture(router, RequestDispatchMode::Inline);
     let pre_dispatch_wait = Duration::from_secs(5);
     let received_at = Instant::now() - pre_dispatch_wait;
     let dispatch = fixture.dispatcher.dispatch_request(

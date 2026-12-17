@@ -30,6 +30,9 @@ async fn real_imds_credentials_stop_after_policy_revocation() -> Result<(), Box<
         .configure(&ProviderConfig::default().with_http_client(http_client))
         .endpoint(format!("http://{}", listener.local_addr()?))
         .unwrap()
+        // 慢机首次构建 route-aware 客户端可超过默认 1s；只放宽等待，策略断言不变。
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(10))
         .build();
     let credentials_provider = aws_config::imds::credentials::ImdsCredentialsProvider::builder()
         .profile("test-role")

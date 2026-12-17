@@ -2,8 +2,8 @@
 //!
 //! 裁点（第一期）：
 //! - MITM 面：`SocksMitmMode` 与 `Socks5TcpConnection::Mitm/DetectTls` 变体未移植；
-//!   SOCKS5 TCP 只做策略检查后的直接转发。`NetworkMode::None`（无网络访问）下
-//!   TCP/UDP 一律拒绝（codex 的 Limited 语义在裁掉 MITM 后退化为全拒）。
+//!   SOCKS5 TCP 支持策略检查后的直接转发与可信 HTTP CONNECT 上游隧道。
+//!   `NetworkMode::None`（无网络访问）下 TCP/UDP 一律拒绝。
 
 use crate::BlockedRequest;
 use crate::NetworkDecision;
@@ -15,11 +15,13 @@ use crate::NetworkPolicyRequest;
 use crate::NetworkPolicyRequestArgs;
 use crate::NetworkProtocol;
 use crate::attribution::BindConnectionAttribution;
+use crate::connect_policy::DialPolicy;
 use crate::connect_policy::TargetCheckedTcpConnector;
 use crate::connection_lifecycle::CancelOnShutdown;
 use crate::network_policy::BlockDecisionAuditEventArgs;
 use crate::network_policy::emit_block_decision_audit_event;
 use crate::network_policy::evaluate_host_policy;
+use crate::network_policy::evaluate_host_policy_for_dial;
 use crate::policy::normalize_host;
 use crate::reasons::REASON_METHOD_NOT_ALLOWED;
 use crate::reasons::REASON_PROXY_DISABLED;
@@ -31,13 +33,17 @@ use anyhow::Context as _;
 use anyhow::Result;
 use rama_core::Service;
 use rama_core::error::BoxError;
+use rama_core::extensions::Extensions;
+use rama_core::extensions::ExtensionsMut;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::graceful::ShutdownGuard;
 use rama_core::service::BoxService;
 use rama_core::service::service_fn;
+use rama_core::stream::rewind::Rewind;
 use rama_net::client::EstablishedClientConnection;
 use rama_net::proxy::ProxyRequest;
 use rama_net::proxy::StreamForwardService;
+use rama_net::stream::Socket;
 use rama_net::stream::SocketInfo;
 use rama_socks5::Socks5Acceptor;
 use rama_socks5::server::DefaultConnector;
@@ -50,8 +56,14 @@ use rama_tcp::server::TcpListener;
 use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context as TaskContext;
+use std::task::Poll;
 use std::time::Instant;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::io::ReadBuf;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -148,26 +160,25 @@ pub(crate) fn socks5_proxy_service(
     environment_id: Option<String>,
     enable_socks5_udp: bool,
 ) -> BoxService<TcpStream, (), BoxError> {
-    let tcp_connector = TargetCheckedTcpConnector::new(state.clone());
     let policy_tcp_connector = service_fn({
         let policy_decider = policy_decider.clone();
         let environment_id = environment_id.clone();
         move |req: TcpRequest| {
-            let tcp_connector = tcp_connector.clone();
             let policy_decider = policy_decider.clone();
             let environment_id = environment_id.clone();
-            async move { handle_socks5_tcp(req, tcp_connector, policy_decider, environment_id).await }
+            async move { handle_socks5_tcp(req, policy_decider, environment_id).await }
         }
     });
 
-    // 裁点（MITM）：codex 的 `proxy_socks5_tcp` 还要分发 MITM 连接形态；裁掉后
-    // 只剩直接转发一种。
-    let socks_proxy = service_fn(|request: ProxyRequest<TcpStream, TcpStream>| async move {
-        StreamForwardService::default()
-            .serve(request)
-            .await
-            .map_err(|err| -> BoxError { err.into() })
-    });
+    // 裁点（MITM）：只保留 direct / trusted-CONNECT tunnel 两种连接形态。
+    let socks_proxy = service_fn(
+        |request: ProxyRequest<TcpStream, Socks5TcpConnection>| async move {
+            StreamForwardService::default()
+                .serve(request)
+                .await
+                .map_err(|err| -> BoxError { err.into() })
+        },
+    );
     let socks_connector = DefaultConnector::default()
         .with_connector(policy_tcp_connector)
         .with_service(socks_proxy);
@@ -196,11 +207,10 @@ pub(crate) fn socks5_proxy_service(
 }
 
 async fn handle_socks5_tcp(
-    req: TcpRequest,
-    tcp_connector: TargetCheckedTcpConnector,
+    mut req: TcpRequest,
     policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     environment_id: Option<String>,
-) -> Result<EstablishedClientConnection<TcpStream, TcpRequest>, BoxError> {
+) -> Result<EstablishedClientConnection<Socks5TcpConnection, TcpRequest>, BoxError> {
     let app_state = req
         .extensions()
         .get::<Arc<NetworkProxyState>>()
@@ -209,6 +219,7 @@ async fn handle_socks5_tcp(
 
     let host = normalize_host(&req.authority.host.to_string());
     let port = req.authority.port;
+    let target = req.authority.clone();
     if host.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid host").into());
     }
@@ -319,7 +330,14 @@ async fn handle_socks5_tcp(
         exec_policy_hint: None,
     });
 
-    match evaluate_host_policy(&app_state, policy_decider.as_ref(), &request).await {
+    match evaluate_host_policy_for_dial(
+        &app_state,
+        policy_decider.as_ref(),
+        &request,
+        Some((&target, req.extensions_mut())),
+    )
+    .await
+    {
         Ok(NetworkDecision::Deny {
             reason,
             source,
@@ -360,11 +378,10 @@ async fn handle_socks5_tcp(
         }
     }
 
-    // 裁点（MITM）：codex 在此处按 host hook / 凭证经纪选择 MITM 连接形态；裁掉后
-    // 一律直接拨号。
+    // 裁点（MITM）：按 host hook / 凭证经纪选择 MITM 的分支未移植。
     info!("SOCKS upstream dial started (host={host}, port={port})");
     let connect_started_at = Instant::now();
-    let result = tcp_connector.serve(req).await;
+    let result = connect_opaque_tcp(app_state, req).await;
     match &result {
         Ok(_) => info!(
             "SOCKS upstream dial established (host={host}, port={port}, elapsed_ms={})",
@@ -376,6 +393,112 @@ async fn handle_socks5_tcp(
         ),
     }
     result
+}
+
+async fn connect_opaque_tcp(
+    state: Arc<NetworkProxyState>,
+    req: TcpRequest,
+) -> Result<EstablishedClientConnection<Socks5TcpConnection, TcpRequest>, BoxError> {
+    if let Some(proxy) = &state.tcp_upstream_proxy {
+        let tunnel = proxy
+            .connect(
+                &state,
+                &req.authority,
+                DialPolicy::authorization(req.extensions(), &req.authority),
+            )
+            .await?;
+        return Ok(EstablishedClientConnection {
+            input: req,
+            conn: Socks5TcpConnection::Tunnel(tunnel),
+        });
+    }
+    let EstablishedClientConnection { input, conn } =
+        TargetCheckedTcpConnector::new(state).serve(req).await?;
+    Ok(EstablishedClientConnection {
+        input,
+        conn: Socks5TcpConnection::Direct(conn),
+    })
+}
+
+/// 裁掉 MITM 后仍需统一 direct 与 trusted-CONNECT tunnel 的流类型。
+#[derive(Debug)]
+enum Socks5TcpConnection {
+    Direct(TcpStream),
+    Tunnel(Rewind<TcpStream>),
+}
+
+impl AsyncRead for Socks5TcpConnection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tunnel(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Socks5TcpConnection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tunnel(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tunnel(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tunnel(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+impl Socket for Socks5TcpConnection {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Direct(stream) => stream.local_addr(),
+            Self::Tunnel(_) => Ok(SocketAddr::from(([0, 0, 0, 0], 0))),
+        }
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Direct(stream) => stream.peer_addr(),
+            Self::Tunnel(_) => Ok(SocketAddr::from(([0, 0, 0, 0], 0))),
+        }
+    }
+}
+
+impl ExtensionsRef for Socks5TcpConnection {
+    fn extensions(&self) -> &Extensions {
+        match self {
+            Self::Direct(stream) => stream.extensions(),
+            Self::Tunnel(stream) => stream.extensions(),
+        }
+    }
+}
+
+impl ExtensionsMut for Socks5TcpConnection {
+    fn extensions_mut(&mut self) -> &mut Extensions {
+        match self {
+            Self::Direct(stream) => stream.extensions_mut(),
+            Self::Tunnel(stream) => stream.extensions_mut(),
+        }
+    }
 }
 
 async fn inspect_socks5_udp(
@@ -585,7 +708,6 @@ mod tests {
     use rama_core::extensions::ExtensionsMut;
     use rama_net::address::HostWithPort;
     use rama_net::address::SocketAddress;
-    use rama_net::stream::Socket as _;
     use rama_socks5::server::udp::RelayDirection;
     use std::net::IpAddr;
     use std::net::Ipv4Addr;
@@ -612,7 +734,12 @@ mod tests {
 
     fn state_for_settings(network: NetworkProxyConfig) -> Arc<NetworkProxyState> {
         let config = network;
-        let state = build_config_state(config, NetworkProxyConstraints::default()).unwrap();
+        let state = build_config_state(
+            config,
+            NetworkProxyConstraints::default(),
+            crate::Platform::native(),
+        )
+        .unwrap();
         let reloader = Arc::new(StaticReloader {
             state: state.clone(),
         });
@@ -632,10 +759,7 @@ mod tests {
 
         let (result, events) = capture_events(|| async {
             handle_socks5_tcp(
-                request,
-                TargetCheckedTcpConnector::new(state.clone()),
-                /*policy_decider*/ None,
-                /*environment_id*/ None,
+                request, /*policy_decider*/ None, /*environment_id*/ None,
             )
             .await
         })
@@ -677,10 +801,7 @@ mod tests {
 
         let (result, events) = capture_events(|| async {
             handle_socks5_tcp(
-                request,
-                TargetCheckedTcpConnector::new(state),
-                /*policy_decider*/ None,
-                /*environment_id*/ None,
+                request, /*policy_decider*/ None, /*environment_id*/ None,
             )
             .await
         })
@@ -725,10 +846,7 @@ mod tests {
         request.extensions_mut().insert(state.clone());
 
         let connection = handle_socks5_tcp(
-            request,
-            TargetCheckedTcpConnector::new(state),
-            /*policy_decider*/ None,
-            /*environment_id*/ None,
+            request, /*policy_decider*/ None, /*environment_id*/ None,
         )
         .await
         .expect("proxy-mode SOCKS should dial directly");

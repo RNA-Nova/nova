@@ -26,7 +26,16 @@ use serde::Serialize;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentNetworkPolicy {
+    /// 即使直接网络受限，也要求经托管代理路由。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_proxy: bool,
+    /// 将托管 Linux 沙箱的出站 TCP 经 SOCKS5 代理路由。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_tcp: bool,
     pub domains: Option<NetworkDomainPermissions>,
+    /// 环境中每次执行都继承的待审批主机选择器。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_domains: Vec<String>,
     pub unix_sockets: Option<NetworkUnixSocketPermissions>,
     pub allow_upstream_proxy: bool,
     pub dangerously_allow_all_unix_sockets: bool,
@@ -41,7 +50,10 @@ impl EnvironmentNetworkPolicy {
     /// 抓取可移植的流量限制，不暴露 controller 运行时设置。
     pub fn from_config(config: &NetworkProxyConfig, managed_allowed_domains_only: bool) -> Self {
         Self {
+            requires_proxy: config.enabled,
+            transparent_tcp: config.transparent_tcp,
             domains: config.domains.clone(),
+            review_domains: config.review_domains.clone(),
             unix_sockets: config.unix_sockets.clone(),
             allow_upstream_proxy: config.allow_upstream_proxy,
             dangerously_allow_all_unix_sockets: config
@@ -54,6 +66,17 @@ impl EnvironmentNetworkPolicy {
 
     /// 应用 attachment 拥有的流量设置，保留继承的 deny 与代理设置。
     pub fn apply_to(&self, config: &mut NetworkProxyConfig) {
+        config.transparent_tcp |= self.transparent_tcp;
+        // owner 与 controller 都不能移除对方的 review 选择器。
+        for pattern in &self.review_domains {
+            if !config
+                .review_domains
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(pattern))
+            {
+                config.review_domains.push(pattern.clone());
+            }
+        }
         // 用 owner 的域名规则，但不丢 controller 的 deny。
         let inherited_denials = config.denied_domains().unwrap_or_default();
         config.domains.clone_from(&self.domains);
@@ -159,7 +182,10 @@ mod tests {
         dangerously_allow_all_unix_sockets: bool,
     ) -> EnvironmentNetworkPolicy {
         EnvironmentNetworkPolicy {
+            requires_proxy: false,
+            transparent_tcp: false,
             domains: None,
+            review_domains: Vec::new(),
             unix_sockets,
             allow_upstream_proxy: false,
             dangerously_allow_all_unix_sockets,
@@ -172,6 +198,39 @@ mod tests {
     // dangerously_allow_all_unix_sockets.unwrap_or(config.unix_sockets.is_none())`
     // ——controller 省略 socket 面时 attachment 授予的 Allow 条目必须存活。
     // （锚点镜像面无该语义的直接单测，本测试为 nova 侧补位。）
+    #[test]
+    fn apply_to_merges_transparent_tcp_and_review_domains() {
+        let mut config = NetworkProxyConfig {
+            enabled: true,
+            review_domains: vec!["controller.example".to_string()],
+            ..NetworkProxyConfig::default()
+        };
+        let owner = EnvironmentNetworkPolicy {
+            requires_proxy: true,
+            transparent_tcp: true,
+            review_domains: vec![
+                "controller.example".to_string(),
+                "owner.example".to_string(),
+            ],
+            ..owner_policy(None, false)
+        };
+
+        owner.apply_to(&mut config);
+
+        assert!(config.transparent_tcp);
+        assert_eq!(
+            config.review_domains,
+            vec![
+                "controller.example".to_string(),
+                "owner.example".to_string()
+            ]
+        );
+        let captured = EnvironmentNetworkPolicy::from_config(&config, false);
+        assert!(captured.requires_proxy);
+        assert!(captured.transparent_tcp);
+        assert_eq!(captured.review_domains, config.review_domains);
+    }
+
     #[test]
     fn apply_to_preserves_owner_socket_grants_when_controller_omits_socket_policy() {
         let mut config = NetworkProxyConfig::default();

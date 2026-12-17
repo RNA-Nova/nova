@@ -18,7 +18,7 @@ pub(super) fn materialize(shell: ShellType, state: &str) -> io::Result<File> {
     // the pathname or retaining a writable handle before unlink. Reuse the root
     // that every filesystem-restricted sandbox hides, independent of
     // NOVA_EXEC_SERVER_HOME.
-    let root = nova_exec_server_sandboxing::prepare_shared_daemon_socket_directory()?;
+    let root = nova_exec_server_uds::prepare_shared_daemon_socket_directory()?;
     let directory = tempfile::tempdir_in(root)?;
     let writer = tempfile::NamedTempFile::new_in(directory.path())?;
     // Open independently, rather than dup: writing must not advance the reader.

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
+#[cfg(windows)]
 use anyhow::Context;
 use anyhow::Result;
 use nova_exec_server_protocol_core::config_types::WindowsSandboxLevel;
@@ -12,8 +14,14 @@ use nova_exec_server_utils_pty::TerminalSize;
 use crate::SandboxType;
 use crate::WindowsSandboxFilesystemOverrides;
 use crate::WindowsSandboxProxySettingsMode;
-// 对位 codex origin/main（spawn 管线批）：tty 进程接入终端查询应答
 use crate::terminal_queries::respond_to_terminal_queries;
+
+/// Terminal and standard I/O options for a prepared command.
+pub struct SpawnOptions<'a> {
+    pub tty: bool,
+    pub stdin_open: bool,
+    pub inherited_fds: nova_exec_server_utils_pty::ChildFds<'a>,
+}
 
 /// Windows-specific inputs for an executor-native process spawn.
 // TODO(anp): Reconcile the Windows backend copy with the supplied sandbox
@@ -30,7 +38,8 @@ pub struct WindowsSandboxSpawnRequest<'a> {
 
 /// Executor-native process launch request shared by local and exec-server execution.
 pub struct SpawnRequest<'a> {
-    pub command: &'a [String],
+    pub program: &'a OsStr,
+    pub args: &'a [String],
     pub cwd: &'a Path,
     pub env: &'a HashMap<String, String>,
     pub arg0: &'a Option<String>,
@@ -38,13 +47,10 @@ pub struct SpawnRequest<'a> {
     pub windows_sandbox: Option<WindowsSandboxSpawnRequest<'a>>,
     pub tty: bool,
     pub stdin_open: bool,
-    // 对位 codex origin/main（spawn 管线批）：&[i32] → ChildFds（区分继承套接字
-    // 与启动附件语义）
     pub inherited_fds: nova_exec_server_utils_pty::ChildFds<'a>,
 }
 
 /// Spawn a process using the backend selected by the prepared sandbox request.
-// 对位 codex origin/main（spawn 管线批）：指标命名映射 codex.process.spawn → nova.process.spawn
 #[tracing::instrument(name = "nova.process.spawn", skip_all)]
 pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> {
     let tty = request.tty;
@@ -62,8 +68,8 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
             let windows = request
                 .windows_sandbox
                 .context("missing Windows sandbox spawn request")?;
-            let executor_home = nova_exec_server_utils_home_dir::find_nova_exec_server_home()
-                .context("windows sandbox: failed to resolve nova executor home")?;
+            let sandbox_home = nova_exec_server_utils_home_dir::find_nova_exec_server_home()
+                .context("windows sandbox: failed to resolve sandbox_home")?;
             let empty_paths = &[];
             let overrides = windows.filesystem_overrides;
 
@@ -71,8 +77,16 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
                 nova_exec_server_windows_sandbox::WindowsSandboxSessionRequest {
                     permission_profile: windows.permission_profile,
                     workspace_roots: windows.workspace_roots,
-                    sandbox_home: executor_home.as_path(),
-                    command: request.command.to_vec(),
+                    sandbox_home: sandbox_home.as_path(),
+                    command: std::iter::once(
+                        request
+                            .program
+                            .to_str()
+                            .context("Windows sandbox program path is not UTF-8")?
+                            .to_owned(),
+                    )
+                    .chain(request.args.iter().cloned())
+                    .collect(),
                     cwd: request.cwd,
                     env_map: request.env.clone(),
                     windows_sandbox_level: windows.windows_sandbox_level,
@@ -106,14 +120,10 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
         anyhow::bail!("Windows sandbox process spawn is unavailable on this platform");
     }
 
-    let (program, args) = request
-        .command
-        .split_first()
-        .context("missing program for process spawn")?;
     let spawned = if tty {
         nova_exec_server_utils_pty::pty::spawn_process(
-            program,
-            args,
+            request.program,
+            request.args,
             request.cwd,
             request.env,
             request.arg0,
@@ -123,8 +133,8 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
         .await
     } else if request.stdin_open {
         nova_exec_server_utils_pty::pipe::spawn_process(
-            program,
-            args,
+            request.program,
+            request.args,
             request.cwd,
             request.env,
             request.arg0,
@@ -133,8 +143,8 @@ pub async fn spawn_process(request: SpawnRequest<'_>) -> Result<SpawnedProcess> 
         .await
     } else {
         nova_exec_server_utils_pty::pipe::spawn_process_no_stdin(
-            program,
-            args,
+            request.program,
+            request.args,
             request.cwd,
             request.env,
             request.arg0,

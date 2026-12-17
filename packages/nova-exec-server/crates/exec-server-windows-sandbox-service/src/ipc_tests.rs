@@ -1,14 +1,4 @@
-// 对位 codex 39f4277087 `windows-sandbox-service/src/ipc_tests.rs`。
-// 瘦版说明（config_parse_errors_are_distinguished_from_policy_and_io_failures /
-// policy_event_excludes_real_parser_values_but_retains_safe_codes 两例）：锚点原版
-// 依赖 codex-core/codex-config 的错误类型链构造（nova 未镜像），此处以纯
-// toml::de::Error / std::io::Error 构造直驱 ipc.rs 的 is_config_parse_error /
-// policy_rejection_diagnostic（两者本体在案）。裁点：schema_error 的
-// deserialize_config_toml_with_base 构造链、RequirementsError /
-// CloudConfigLayersError 包装类型、CloudConfigBundleLoadError 的 cloud= 分类臂
-//（nova 无 cloud config 加载链，ipc.rs policy_rejection_diagnostic 注释在案）。
 use super::MAX_RESPONSE_MESSAGE_BYTES;
-use super::OwnedHandle;
 use super::PipeConnection;
 use super::ServiceRequest;
 use super::accept_pipe_connection;
@@ -35,6 +25,9 @@ use nova_exec_server_windows_sandbox::read_provisioning_frame;
 use nova_exec_server_windows_sandbox::to_wide;
 use nova_exec_server_windows_sandbox::write_provisioning_frame;
 use pretty_assertions::assert_eq;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
@@ -48,6 +41,66 @@ use windows_sys::Win32::Foundation as foundation;
 use windows_sys::Win32::Storage::FileSystem as filesystem;
 use windows_sys::Win32::Storage::Packaging::Appx;
 use windows_sys::Win32::System::Pipes as pipes;
+
+struct NonOwningPipeHandle(foundation::HANDLE);
+
+// SAFETY: Pipe handles are opaque process-wide tokens that may be passed between
+// threads. This wrapper does not own the handle or extend its lifetime.
+unsafe impl Send for NonOwningPipeHandle {}
+
+// Run as LocalSystem on a disposable Windows VM. The interactive user seeds both
+// homes with the legacy DACL, with a SYSTEM WRITE_DAC deny on the second bin.
+#[test]
+#[ignore = "requires SYSTEM, an interactive owner, and two user-owned legacy sandbox homes"]
+fn repair_legacy_bin_as_its_owner() -> anyhow::Result<()> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+
+    let session = std::env::var("CODEX_TEST_OWNER_SESSION")?.parse()?;
+    let mut token = std::ptr::null_mut();
+    if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: WTSQueryUserToken transferred this interactive user's token.
+    let owner = unsafe { OwnedHandle::from_raw_handle(token) };
+    for (variable, should_repair) in [
+        ("CODEX_TEST_LEGACY_HOME", true),
+        ("CODEX_TEST_DENIED_HOME", false),
+    ] {
+        let home = std::path::PathBuf::from(std::env::var(variable)?);
+        let (home, _pins) = crate::package_lifecycle::with_owner_impersonation(token, || {
+            prepare_sandbox_home(
+                &home,
+                SetupRuntime::Legacy,
+                DirectoryOpenDisposition::OpenExisting,
+            )
+        })?;
+        let open = || {
+            super::pin_directory(
+                &home.join(".sandbox-bin"),
+                filesystem::READ_CONTROL | filesystem::WRITE_DAC,
+                DirectoryOpenDisposition::OpenExisting,
+            )
+        };
+        let denied = open().expect_err("the seeded bin must refuse SYSTEM ACL writes");
+        assert_eq!(
+            denied
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(5)
+        );
+        let repair = || crate::provisioning::legacy_bin::prepare(&home, owner.as_handle());
+        if should_repair {
+            repair()?;
+            open()?;
+            repair()?;
+        } else {
+            assert!(repair().is_err());
+            assert!(open().is_err());
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn provisioning_error_response_preserves_causes_within_message_limits() {
@@ -187,14 +240,14 @@ fn registration_refresh_is_explicit_and_requires_registered_core() {
 
 #[test]
 fn runtime_registration_has_no_unpackaged_or_foreground_identity_exemption() {
-    let service = Some("OpenAI.Codex_testpublisher");
+    let service = Some("Nova.ExecServer_testpublisher");
     assert!(crate::package_identity::require_runtime_package_family(service, service).is_ok());
     for (client, service) in [
         (None, service),
         (service, None),
         (None, None),
-        (Some("OpenAI.CodexBeta_testpublisher"), service),
-        (Some("OpenAI.Codex_otherpublisher"), service),
+        (Some("Nova.ExecServerBeta_testpublisher"), service),
+        (Some("Nova.ExecServer_otherpublisher"), service),
     ] {
         assert!(crate::package_identity::require_runtime_package_family(client, service).is_err());
     }
@@ -236,84 +289,6 @@ fn unavailable_response_round_trips_through_provisioning_frame() {
             },
         })
     ));
-}
-
-// 瘦版（对位 codex 39f4277087 ipc_tests.rs 同例，裁点见文件头）：正例以纯
-// toml::de::Error 覆盖 is_config_parse_error 的两条识别臂（直挂 / io 内嵌）；
-// 负例与锚点逐行一致。
-#[test]
-fn config_parse_errors_are_distinguished_from_policy_and_io_failures() {
-    let contents = "[";
-    // 直挂 toml::de::Error（对位锚点 schema_error 正例的识别语义）
-    let direct_parse = anyhow::Error::new(toml::from_str::<toml::Value>(contents).unwrap_err());
-    // io::Error 内嵌 toml::de::Error（对位锚点 syntax_error 正例的 io 包装形态）
-    let io_wrapped_parse = anyhow::Error::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        toml::from_str::<toml::Value>(contents).unwrap_err(),
-    ));
-    for error in [direct_parse, io_wrapped_parse] {
-        assert!(is_config_parse_error(
-            &error.context("load managed configuration"),
-        ));
-    }
-
-    for error in [
-        anyhow::anyhow!("managed policy does not permit the elevated Windows sandbox"),
-        anyhow::Error::new(std::io::Error::from_raw_os_error(
-            foundation::ERROR_ACCESS_DENIED as i32,
-        )),
-        anyhow::Error::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid credentials",
-        )),
-    ] {
-        assert!(!is_config_parse_error(
-            &error.context("load managed configuration"),
-        ));
-    }
-}
-
-// 瘦版（对位 codex 39f4277087 ipc_tests.rs 同例，裁点见文件头）：以 io::Error
-// 内嵌 parser 渲染文本模拟"携带 parser 原文但非 parse 错误"的配置加载失败，
-// 守住 stage 标签表与"parser 原文不进持久事件"的 sanitize 语义。
-#[test]
-fn policy_event_excludes_real_parser_values_but_retains_safe_codes() {
-    let contents = "Authorization = \"Bearer synthetic-secret";
-    let parse_error = toml::from_str::<toml::Value>(contents).unwrap_err();
-    for error in [
-        // 对位锚点 RequirementsError→io::Error：原文直嵌
-        std::io::Error::new(std::io::ErrorKind::InvalidData, parse_error.to_string()),
-        // 对位锚点 CloudConfigLayersError→io::Error：加载器包装后再嵌
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("failed to load cloud config fragment: {parse_error}"),
-        ),
-    ] {
-        let error = anyhow::Error::new(error).context("load managed configuration");
-        assert!(format!("{error:#}").contains("synthetic-secret"));
-        assert!(!is_config_parse_error(&error));
-        assert_eq!(
-            policy_rejection_diagnostic(&error),
-            "Nova sandbox provisioning was rejected by administrator policy: stage=managed io=InvalidData win32=None"
-        );
-    }
-
-    for (error, expected) in [
-        (
-            anyhow::Error::new(std::io::Error::from_raw_os_error(5))
-                .context("load bootstrap configuration"),
-            "stage=bootstrap io=PermissionDenied win32=Some(5)",
-        ),
-        (
-            anyhow::anyhow!("{contents}"),
-            "stage=unknown cause=unavailable",
-        ),
-    ] {
-        assert_eq!(
-            policy_rejection_diagnostic(&error),
-            format!("Nova sandbox provisioning was rejected by administrator policy: {expected}")
-        );
-    }
 }
 
 #[test]
@@ -553,7 +528,8 @@ fn unpackaged_pipe_clients_are_rejected_before_sending_a_request() {
         )
     };
     assert_ne!(server, foundation::INVALID_HANDLE_VALUE);
-    let server = OwnedHandle(server);
+    // SAFETY: CreateNamedPipeW returned a valid owned handle.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
 
     let client = unsafe {
         filesystem::CreateFileW(
@@ -563,18 +539,19 @@ fn unpackaged_pipe_clients_are_rejected_before_sending_a_request() {
             ptr::null(),
             filesystem::OPEN_EXISTING,
             0,
-            0,
+            ptr::null_mut(),
         )
     };
     assert_ne!(client, foundation::INVALID_HANDLE_VALUE);
-    let _client = OwnedHandle(client);
+    // SAFETY: CreateFileW returned a valid owned handle.
+    let _client = unsafe { OwnedHandle::from_raw_handle(client) };
 
-    let connected = unsafe { pipes::ConnectNamedPipe(server.0, ptr::null_mut()) };
+    let connected = unsafe { pipes::ConnectNamedPipe(server.as_raw_handle(), ptr::null_mut()) };
     assert!(
         connected != 0 || unsafe { foundation::GetLastError() } == foundation::ERROR_PIPE_CONNECTED
     );
 
-    let error = match crate::package_identity::authorize_client_process(server.0) {
+    let error = match crate::package_identity::authorize_client_process(server.as_raw_handle()) {
         Ok(_) => panic!("an unpackaged client was authorized without sending a request"),
         Err(error) => error,
     };
@@ -609,7 +586,8 @@ fn disconnected_pipe_clients_do_not_prevent_subsequent_connections() {
         )
     };
     assert_ne!(server, foundation::INVALID_HANDLE_VALUE);
-    let server = OwnedHandle(server);
+    // SAFETY: CreateNamedPipeW returned a valid owned handle.
+    let server = unsafe { OwnedHandle::from_raw_handle(server) };
 
     let first_client = unsafe {
         filesystem::CreateFileW(
@@ -619,19 +597,24 @@ fn disconnected_pipe_clients_do_not_prevent_subsequent_connections() {
             ptr::null(),
             filesystem::OPEN_EXISTING,
             0,
-            0,
+            ptr::null_mut(),
         )
     };
     assert_ne!(first_client, foundation::INVALID_HANDLE_VALUE);
-    drop(OwnedHandle(first_client));
+    // SAFETY: CreateFileW returned a valid owned handle.
+    drop(unsafe { OwnedHandle::from_raw_handle(first_client) });
 
     assert_eq!(
-        accept_pipe_connection(server.0).unwrap(),
+        accept_pipe_connection(server.as_raw_handle()).unwrap(),
         PipeConnection::Disconnected
     );
 
-    let server_handle = server.0;
-    let listener = std::thread::spawn(move || accept_pipe_connection(server_handle));
+    let server_handle = NonOwningPipeHandle(server.as_raw_handle());
+    let listener = std::thread::spawn(move || {
+        // Capture the wrapper rather than its raw pointer field.
+        let server_handle = &server_handle;
+        accept_pipe_connection(server_handle.0)
+    });
     let available = unsafe { pipes::WaitNamedPipeW(name.as_ptr(), 5_000) };
     assert_ne!(
         available,
@@ -647,7 +630,7 @@ fn disconnected_pipe_clients_do_not_prevent_subsequent_connections() {
             ptr::null(),
             filesystem::OPEN_EXISTING,
             0,
-            0,
+            ptr::null_mut(),
         )
     };
     assert_ne!(
@@ -656,14 +639,18 @@ fn disconnected_pipe_clients_do_not_prevent_subsequent_connections() {
         "connect replacement named-pipe client: {}",
         std::io::Error::last_os_error()
     );
-    let next_client = OwnedHandle(next_client);
+    // SAFETY: CreateFileW returned a valid owned handle.
+    let next_client = unsafe { OwnedHandle::from_raw_handle(next_client) };
     assert_eq!(
         listener.join().expect("join named-pipe listener").unwrap(),
         PipeConnection::Connected
     );
 
     drop(next_client);
-    assert_ne!(unsafe { pipes::DisconnectNamedPipe(server.0) }, 0);
+    assert_ne!(
+        unsafe { pipes::DisconnectNamedPipe(server.as_raw_handle()) },
+        0
+    );
 
     let timeout = Duration::from_secs(5);
     let deadline = Instant::now() + timeout;
@@ -680,7 +667,7 @@ fn disconnected_pipe_clients_do_not_prevent_subsequent_connections() {
 
     let (accepted_tx, accepted_rx) = mpsc::channel();
     let listener = std::thread::spawn(move || {
-        let _ = accepted_tx.send(accept_pipe_connection(server.0));
+        let _ = accepted_tx.send(accept_pipe_connection(server.as_raw_handle()));
         drop(server);
     });
     let accepted = accepted_rx.recv_timeout(timeout);

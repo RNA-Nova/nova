@@ -1,7 +1,4 @@
 //! Check outcome accounting and timings without installing process-global metrics.
-//! （对位 codex c2eb1f42a0 `sandbox_integrity/runner_tests.rs`；指标名与依赖标签
-//! 按 nova 改名纪律调整：codex.sandbox_integrity.* → exec_server_sandbox_integrity_*、
-//! 依赖标签 "codex" → "nova"）
 
 use super::super::backend_tests::deny_glob;
 use super::super::backend_tests::sandbox_request;
@@ -80,15 +77,15 @@ fn records_every_outcome_and_times_preparation_without_paths() -> anyhow::Result
     ]);
     let mut request = sandbox_request(&root, &broad_policy);
     // The same policy is checked when configured, but skipped for an approved escalation.
-    runtime.block_on(run_checks_with_metrics(&request, Some(&metrics)));
+    runtime.block_on(run_checks_with_metrics((&request).into(), Some(&metrics)));
     request.sandbox_override = SandboxOverride::EscalatedSandboxWithRestrictions;
-    runtime.block_on(run_checks_with_metrics(&request, Some(&metrics)));
+    runtime.block_on(run_checks_with_metrics((&request).into(), Some(&metrics)));
     request.sandbox_override = SandboxOverride::NoOverride;
     request.sandbox = SandboxType::None;
-    runtime.block_on(run_checks_with_metrics(&request, Some(&metrics)));
+    runtime.block_on(run_checks_with_metrics((&request).into(), Some(&metrics)));
     request.sandbox = backend::SANDBOX_TYPE;
     request.permission_profile = PermissionProfile::Disabled;
-    runtime.block_on(run_checks_with_metrics(&request, Some(&metrics)));
+    runtime.block_on(run_checks_with_metrics((&request).into(), Some(&metrics)));
     let mut expected_preparations = 1;
     if cfg!(any(target_os = "linux", target_os = "windows")) {
         let policy = FileSystemSandboxPolicy::restricted(vec![
@@ -102,7 +99,7 @@ fn records_every_outcome_and_times_preparation_without_paths() -> anyhow::Result
         ]);
         request.permission_profile =
             PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
-        runtime.block_on(run_checks_with_metrics(&request, Some(&metrics)));
+        runtime.block_on(run_checks_with_metrics((&request).into(), Some(&metrics)));
         // Preparation still runs, but no dependency receives another check result.
         expected_preparations += 1;
     }
@@ -117,7 +114,7 @@ fn records_every_outcome_and_times_preparation_without_paths() -> anyhow::Result
             let _ = wait.recv();
         });
         ready.await?;
-        let mut check = Box::pin(run_checks_with_metrics(&request, Some(&metrics)));
+        let mut check = Box::pin(run_checks_with_metrics((&request).into(), Some(&metrics)));
         assert!(futures::poll!(&mut check).is_pending());
         tokio::time::advance(CHECK_TIMEOUT + Duration::from_millis(/*millis*/ 1)).await;
         assert!(futures::poll!(&mut check).is_ready());
@@ -148,7 +145,7 @@ fn records_every_outcome_and_times_preparation_without_paths() -> anyhow::Result
                         || attributes["error_kind"] == "timeout"
                         || matches!(
                             attributes["dependency"].as_str(),
-                            "nova" | "sandbox_launcher" | "preparation"
+                            "executor" | "sandbox_launcher" | "preparation"
                         )
                     {
                         *outcomes
@@ -174,7 +171,7 @@ fn records_every_outcome_and_times_preparation_without_paths() -> anyhow::Result
         }
     }
     let mut expected_outcomes = vec![
-        ["nova", "finding", "none"],
+        ["executor", "finding", "none"],
         ["writable", "finding", "none"],
         ["protected", "clean", "none"],
         ["missing", "missing", "other"],

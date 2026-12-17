@@ -8,9 +8,9 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 
-const PREFIX: &str = "NOVA_EXEC_SERVER_SANDBOX_LAUNCH_";
-const COUNT: &str = "NOVA_EXEC_SERVER_SANDBOX_LAUNCH_COUNT";
-const LENGTH: &str = "NOVA_EXEC_SERVER_SANDBOX_LAUNCH_BYTES";
+const PREFIX: &str = "NOVA_SANDBOX_LAUNCH_";
+const COUNT: &str = "NOVA_SANDBOX_LAUNCH_COUNT";
+const LENGTH: &str = "NOVA_SANDBOX_LAUNCH_BYTES";
 const CHUNK_BYTES: usize = 16 * 1024;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHUNKS: usize = MAX_BYTES / (CHUNK_BYTES - 3) + 1;

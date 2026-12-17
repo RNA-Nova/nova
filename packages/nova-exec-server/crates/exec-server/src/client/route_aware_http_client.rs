@@ -40,8 +40,22 @@ use nova_exec_server_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY;
 /// http/request 的 valueEnvVar 保护名单（对位 codex HTTP_HEADER_ENV_DENYLIST）：
 /// 执行端本机的敏感环境变量不许经客户端点名的头代发——executor 侧凭据
 /// 不可跨线泄露给客户端。收 nova 自家 token + 通用云凭据 + 本仓供应商 key。
+///
+/// 对位 codex 0.172：CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN → Nova 同名 Noise
+/// token；OPENAI_API_KEY 保留；CODEX_API_KEY/ACCESS_TOKEN/CONNECTORS_TOKEN
+/// 按品牌映射为 NOVA_API_KEY/NOVA_ACCESS_TOKEN/NOVA_EXEC_SERVER_REGISTRY_TOKEN。
+/// 裁点：OpenAI identity 族（FEDERATION_RULE_ID/IDENTITY_TOKEN_FILE/
+/// WORKLOAD_IDENTITY_CONTEXT）与 GUARDIAN_DECISIONS_API_KEY 属未镜像的
+/// OpenAI 内部身份面，Nova 无对应变量，不列入。
 const HTTP_HEADER_ENV_DENYLIST: &[&str] = &[
     PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
+    crate::environment::NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR,
+    "NOVA_EXEC_SERVER_REGISTRY_TOKEN",
+    "NOVA_DEV_SSH_CLIENT_TOKEN",
+    "NOVA_DEV_SSH_NODE_TOKEN",
+    "OPENAI_API_KEY",
+    "NOVA_API_KEY",
+    "NOVA_ACCESS_TOKEN",
     "VOLCENGINE_API_KEY",
     "MOONSHOT_API_KEY",
     "KIMI_API_KEY",

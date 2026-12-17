@@ -102,6 +102,11 @@ static TEST_BINARY_DISPATCH: () = {
         nova_exec_server::run_fs_helper_main();
     }
     #[cfg(target_os = "windows")]
+    if argv1 == nova_exec_server_sandboxing::NOVA_EXEC_SERVER_WINDOWS_MXC_ARG1 {
+        // 对位 codex 测试二进制分派：MXC 沙箱重入时直接执行 helper，避免参数落入 libtest。
+        nova_exec_server_sandboxing::run_windows_mxc_main();
+    }
+    #[cfg(target_os = "windows")]
     if argv1 == NOVA_WINDOWS_SANDBOX_ARG1 {
         nova_exec_server_windows_sandbox::run_windows_sandbox_wrapper_main();
     }
@@ -252,14 +257,14 @@ fn run_exec_server_from_test_binary(mut args: impl Iterator<Item = std::ffi::OsS
     let request_dispatch_mode = match remaining_args.as_slice() {
         [] => RequestDispatchMode::Inline,
         [flag, value] if flag == "--concurrent-requests" => {
-            match value.to_str().map(str::parse::<RequestDispatchMode>) {
-                Some(Ok(mode)) => mode,
-                Some(Err(error)) => {
+            let value = value.to_str().unwrap_or_else(|| {
+                eprintln!("invalid concurrent request count: value is not UTF-8");
+                std::process::exit(1);
+            });
+            match value.parse() {
+                Ok(mode) => mode,
+                Err(error) => {
                     eprintln!("invalid concurrent request count: {error}");
-                    std::process::exit(1);
-                }
-                None => {
-                    eprintln!("invalid concurrent request count");
                     std::process::exit(1);
                 }
             }
@@ -289,6 +294,14 @@ fn run_exec_server_from_test_binary(mut args: impl Iterator<Item = std::ffi::OsS
             std::process::exit(1);
         }
     };
+    // 对位 codex tests/common/mod.rs run_exec_server_from_test_binary 的 macOS
+    // 接线：测试二进制分派的 exec-server 也要应用 allow_symlinked_nova_home
+    // 宽松项，否则 opt-out 测试（exec_process.rs）在夹具下永远走 CLI 之外的
+    // 未接线路径。解析归 utils-home-dir 与 CLI 共用同一函数。
+    #[cfg(target_os = "macos")]
+    let runtime_paths = runtime_paths.with_allowed_symlinked_nova_home(
+        nova_exec_server_utils_home_dir::allowed_symlinked_nova_home_from_config(),
+    );
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

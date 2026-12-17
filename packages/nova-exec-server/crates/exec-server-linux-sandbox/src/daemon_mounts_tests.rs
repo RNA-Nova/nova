@@ -1,5 +1,3 @@
-// （对位 codex 39f4277087 `linux-sandbox/src/daemon_mounts_tests.rs` 全文；
-// 适配：fixture 路径 `codex-daemon` → `nova-daemon`，与 nova 侧 daemon 目录命名一致）
 use super::*;
 use pretty_assertions::assert_eq;
 use test_case::test_case;

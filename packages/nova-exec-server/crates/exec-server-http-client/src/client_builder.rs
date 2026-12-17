@@ -33,15 +33,17 @@ use crate::custom_ca::build_reqwest_client_with_custom_ca;
 #[derive(Clone)]
 pub struct HttpClientBuilder {
     http2_prior_knowledge: bool,
+    http2_keep_alive: Option<(Duration, Duration)>,
+    disable_pool_idle_timeout: bool,
     pub(crate) default_headers: Option<HeaderMap>,
     follow_redirects: bool,
     pub(crate) redirect_observed: Option<Arc<AtomicBool>>,
-    connect_timeout: Option<Duration>,
-    // 裁点（对位 codex 39f4277087）：锚点此处还有 chatgpt_cloudflare_cookie_store /
-    // chatgpt_cookie_store 两字段及对应构造器；ChatGPT 后端亲和按 nova 纯度边界移除（见 crate README）。
+    pub(crate) connect_timeout: Option<Duration>,
     pub(crate) request_logging: RequestLogging,
     tls_backend: TlsBackend,
-    tls: HttpClientTlsConfig,
+    pub(crate) tls: HttpClientTlsConfig,
+    #[cfg(windows)]
+    windows_proxy_pipe_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -104,6 +106,13 @@ impl HttpClientBuilder {
         self.http2_prior_knowledge = true;
         self
     }
+
+    /// Keep pooled connections reusable during long gaps between requests.
+    pub fn without_pool_idle_timeout(mut self) -> Self {
+        self.disable_pool_idle_timeout = true;
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -139,6 +148,12 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Sends HTTP/2 keepalive pings while a request stream is open.
+    pub fn http2_keep_alive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.http2_keep_alive = Some((interval, timeout));
+        self
+    }
+
     /// Limits only connection establishment, not the request as a whole.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
@@ -162,7 +177,9 @@ impl HttpClientBuilder {
         request_url: &str,
         route_class: ClientRouteClass,
     ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
-        if http_client_factory.network_policy().is_managed() {
+        if http_client_factory.network_policy().is_managed()
+            || http_client_factory.protects_sensitive_headers()
+        {
             return Ok(crate::RouteAwareClientPool::with_builder(
                 http_client_factory.clone(),
                 route_class,
@@ -170,8 +187,20 @@ impl HttpClientBuilder {
             )
             .into_client());
         }
+        let route = http_client_factory.resolve_proxy_route(request_url);
+        #[cfg(windows)]
+        if crate::windows_proxy_auth::can_authenticate_route(request_url, &route) {
+            return Ok(crate::RouteAwareClientPool::with_builder_and_initial_route(
+                http_client_factory.clone(),
+                route_class,
+                self,
+                route,
+            )?
+            .into_client());
+        }
         let (builder, request_logging, default_headers) = self.into_reqwest_parts();
-        let inner = http_client_factory.build_reqwest_client(builder, request_url, route_class)?;
+        let inner =
+            crate::outbound_proxy::build_reqwest_client_for_route(builder, route_class, &route)?;
         Ok(HttpClient::from_parts(
             inner,
             request_logging,
@@ -180,9 +209,6 @@ impl HttpClientBuilder {
     }
 
     /// Builds a client for a route that was already resolved by a route-aware caller.
-    ///
-    /// 裁点（对位 codex 39f4277087）：锚点签名首参为 `&HttpClientFactory`，仅用于取
-    /// ChatGPT cookie store；nova 移除该亲和后参数无消费方，故签名收窄掉它。
     pub(crate) fn build_for_resolved_route(
         self,
         route_class: ClientRouteClass,
@@ -190,23 +216,31 @@ impl HttpClientBuilder {
     ) -> Result<TransportClient, BuildRouteAwareHttpClientError> {
         let explicit_roots = self.tls.root_certificate.is_some();
         let (builder, request_logging, default_headers) = self.into_reqwest_parts();
-        let builder = crate::outbound_proxy::configure_builder_for_resolved_route(
-            builder,
-            route_class,
-            route,
-        )?;
         let inner = if explicit_roots {
-            builder
-                .build()
-                .map_err(BuildRouteAwareHttpClientError::ExplicitTls)?
+            crate::outbound_proxy::configure_builder_for_resolved_route(
+                builder,
+                route_class,
+                route,
+            )?
+            .build()
+            .map_err(BuildRouteAwareHttpClientError::ExplicitTls)?
         } else {
-            build_reqwest_client_with_custom_ca(builder)?
+            crate::outbound_proxy::build_reqwest_client_for_route(builder, route_class, route)?
         };
         Ok(TransportClient::new(
             inner,
             request_logging,
             default_headers,
         ))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_windows_proxy_pipe(
+        mut self,
+        pipe: &crate::windows_proxy_auth::ProxyPipe,
+    ) -> Self {
+        self.windows_proxy_pipe_path = Some(pipe.path().to_owned());
+        self
     }
 
     /// Builds a client using the transport's default proxy behavior.
@@ -303,11 +337,8 @@ impl HttpClientBuilder {
         let inner = match build_with_custom_ca(self.clone().reqwest_builder(proxy_routing)) {
             Ok(inner) => inner,
             Err(error) => {
-                // 对位 codex 39f4277087（target/event.name 按 nova 命名适配：
-                // codex_otel.log_only → nova_exec_server_otel.log_only，
-                // codex.http_client.* → nova.http_client.*）
                 tracing::event!(
-                    target: "nova_exec_server_otel.log_only",
+                    target: "nova_otel.log_only",
                     tracing::Level::WARN,
                     event.name = "nova.http_client.custom_ca_fallback",
                     "HTTP client fell back to system root certificates"
@@ -347,8 +378,20 @@ impl HttpClientBuilder {
 
     fn base_reqwest_builder(self) -> reqwest::ClientBuilder {
         let mut builder = reqwest::Client::builder();
+        #[cfg(windows)]
+        if let Some(path) = self.windows_proxy_pipe_path {
+            builder = builder.windows_named_pipe(path);
+        }
+        if self.disable_pool_idle_timeout {
+            builder = builder.pool_idle_timeout(None);
+        }
         if self.http2_prior_knowledge {
             builder = builder.http2_prior_knowledge();
+        }
+        if let Some((interval, timeout)) = self.http2_keep_alive {
+            builder = builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_timeout(timeout);
         }
         if self.tls_backend == TlsBackend::Rustls || self.tls.client_identity.is_some() {
             ensure_rustls_crypto_provider();
@@ -357,10 +400,10 @@ impl HttpClientBuilder {
         if let Some(certificate) = self.tls.root_certificate {
             builder = builder
                 .tls_built_in_root_certs(false)
-                .add_root_certificate(certificate);
+                .add_root_certificate(certificate.reqwest);
         }
         if let Some(identity) = self.tls.client_identity {
-            builder = builder.identity(identity).https_only(true);
+            builder = builder.identity(identity.reqwest).https_only(true);
         }
         if !self.follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -381,6 +424,8 @@ impl Default for HttpClientBuilder {
     fn default() -> Self {
         Self {
             http2_prior_knowledge: false,
+            http2_keep_alive: None,
+            disable_pool_idle_timeout: false,
             default_headers: None,
             follow_redirects: true,
             redirect_observed: None,
@@ -388,12 +433,12 @@ impl Default for HttpClientBuilder {
             request_logging: RequestLogging::Enabled,
             tls_backend: TlsBackend::TransportDefault,
             tls: HttpClientTlsConfig::default(),
+            #[cfg(windows)]
+            windows_proxy_pipe_path: None,
         }
     }
 }
 
-// 对位 codex 39f4277087：可见性提升为 pub(crate)，供 route_aware_client_pool 的
-// legacy custom-CA fallback 路径复用（锚点同形）。
 #[derive(Clone, Copy)]
 pub(crate) enum ProxyRouting {
     TransportDefault,

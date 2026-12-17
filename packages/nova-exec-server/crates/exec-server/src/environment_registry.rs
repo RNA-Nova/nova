@@ -4,3 +4,7 @@ pub use nova_exec_server_relay_protocol::EnvironmentRegistryHarnessKeyValidation
 pub use nova_exec_server_relay_protocol::EnvironmentRegistryHarnessKeyValidationResponse;
 pub use nova_exec_server_relay_protocol::EnvironmentRegistryRegistrationRequest;
 pub use nova_exec_server_relay_protocol::EnvironmentRegistryRegistrationResponse;
+
+#[cfg(test)]
+#[path = "environment_registry_tests.rs"]
+mod tests;

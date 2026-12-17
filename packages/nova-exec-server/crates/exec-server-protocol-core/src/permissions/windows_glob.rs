@@ -1,7 +1,4 @@
 //! Windows deny-glob scan bounds shared by policy validation and native ACL expansion.
-//!
-//! 对位 codex `protocol/src/permissions/windows_glob.rs`（c53f342fec 起经
-//! `PathConvention::Windows.path_segments` 切分组件）。
 use nova_exec_server_utils_path_uri::PathConvention;
 
 /// Literal scan root and maximum traversal depth for a Windows deny glob.

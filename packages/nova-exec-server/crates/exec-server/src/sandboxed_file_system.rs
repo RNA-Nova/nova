@@ -28,6 +28,7 @@ use crate::fs_sandbox::FileSystemSandboxRunner;
 use crate::protocol::FsCanonicalizeParams;
 use crate::protocol::FsCopyParams;
 use crate::protocol::FsCreateDirectoryParams;
+use crate::protocol::FsGetMetadataBatchParams;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadFileParams;
@@ -76,9 +77,8 @@ impl SandboxedFileSystem {
         let command = self
             .sandbox_runner
             .prepare_command(sandbox)
+            .await
             .map_err(map_sandbox_error)?;
-        // 对位 codex cba716c0f1：开门前跑完整性检查（纯观测，不影响执行）
-        crate::run_integrity_checks(&command).await;
         crate::sandboxed_file_open::open(command, path.clone(), mode)
             .await
             .map_err(map_sandbox_error)
@@ -383,6 +383,39 @@ impl ExecutorFileSystem for SandboxedFileSystem {
         ))
     }
 
+    // 对位 codex 0.172：批量元数据走 fs helper 的 GetMetadataBatch 通道，
+    // 不再落回 ExecutorFileSystem 默认 Unsupported（协议/helper 编解码早已
+    // 具备，此前唯独沙箱后端没接线）。
+    fn get_metadata_batch<'a>(
+        &'a self,
+        paths: &'a [PathUri],
+        options: GetMetadataOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Vec<io::Result<FileMetadata>>> {
+        Box::pin(async move {
+            if paths.is_empty() {
+                return Ok(Vec::new());
+            }
+            if !crate::metadata_batch_fits(paths) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let sandbox = require_platform_sandbox(sandbox)?;
+            let response = self
+                .run_sandboxed(
+                    sandbox,
+                    FsHelperRequest::GetMetadataBatch(FsGetMetadataBatchParams {
+                        paths: paths.to_vec(),
+                        follow_symlinks: (!options.follow_symlinks).then_some(false),
+                        sandbox: None,
+                    }),
+                )
+                .await?
+                .expect_get_metadata_batch()
+                .map_err(map_sandbox_error)?;
+            crate::fs_helper::decode_metadata_batch(response, paths.len())
+        })
+    }
+
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
@@ -449,7 +482,7 @@ fn require_platform_sandbox(
         })
 }
 
-fn map_sandbox_error(error: JSONRPCErrorError) -> io::Error {
+pub(crate) fn map_sandbox_error(error: JSONRPCErrorError) -> io::Error {
     match error.code {
         -32004 => io::Error::new(io::ErrorKind::NotFound, error.message),
         -32600 => io::Error::new(io::ErrorKind::InvalidInput, error.message),

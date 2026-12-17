@@ -621,6 +621,8 @@ fn exported_logs(
         tls: None,
     };
     let otel = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "nova-exec-server".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),

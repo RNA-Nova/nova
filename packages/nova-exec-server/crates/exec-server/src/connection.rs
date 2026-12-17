@@ -258,7 +258,7 @@ fn kill_windows_process_tree(pid: u32) -> bool {
     let pid = pid.to_string();
     // 对位 codex 39f4277087 connection.rs：经 background_command 构造（CREATE_NO_WINDOW
     // 抑制控制台分配）；nova 对位物在 exec-server-windows-sandbox crate。
-    match nova_exec_server_windows_sandbox::background_command::background_command("taskkill")
+    match nova_exec_server_utils_process::background_command("taskkill")
         .args(["/PID", pid.as_str(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -502,6 +502,21 @@ impl JsonRpcConnection {
             connection_label,
             /*ping_interval*/ None,
             Some(MAX_CLIENT_INBOUND_REQUEST_LEN),
+        )
+    }
+
+    /// Direct 模式下 WebSocket 由本 executor 拨出，但承载的是 harness 发来的
+    /// 执行请求，不能套用 harness 客户端的入站小请求上限；传输帧上限仍保留。
+    pub(crate) fn from_direct_websocket<T, E>(stream: T, connection_label: String) -> Self
+    where
+        T: Sink<Message, Error = E> + Stream<Item = Result<Message, E>> + Unpin + Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        Self::from_websocket_stream(
+            stream,
+            connection_label,
+            /*ping_interval*/ None,
+            /*max_inbound_request_len*/ None,
         )
     }
 

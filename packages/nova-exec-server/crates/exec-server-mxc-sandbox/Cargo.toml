@@ -16,8 +16,7 @@ nova-exec-server-protocol-core = { path = "../exec-server-protocol-core" }
 nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path" }
 nova-exec-server-utils-path-uri = { path = "../exec-server-utils-path-uri" }
 nova-exec-server-windows-sandbox = { path = "../exec-server-windows-sandbox" }
-# 对位 codex 1c7c43cd85：wxc_common/appcontainer_common/learning_mode_windows
-# 三个 git crate 合并迁到外部 mxc-sdk 1.0.0（workspace pin）。
+# 对位 codex 0.172.0：公共 MXC V1 SDK（workspace 固定 revision）。
 mxc-sdk = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -27,7 +26,7 @@ thiserror = { workspace = true }
 # mxc-sdk 传递依赖里的 ETW crate 在 GNU Windows 工具链下需要 1.2.3
 # （1.2.4 引入 OneCore_apiset，GNU 工具链不带该导入库）——对位 codex 的 pin。
 tracelogging = "=1.2.3"
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

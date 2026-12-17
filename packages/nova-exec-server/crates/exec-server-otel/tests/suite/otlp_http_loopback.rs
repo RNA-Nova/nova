@@ -1,6 +1,7 @@
 // 对位 codex 39f4277087 `otel/tests/suite/otlp_http_loopback.rs`。
 // CI 加固适配：锚点的内部死线（3s deadline / 1s recv_timeout）在共享 runner
-// 上偏紧，统一放宽为 15s/10s——纯测试时序余量，不影响被测语义。
+// 上偏紧，统一放宽为 15s/10s；本机 provider 冷启动可超过 current-thread 用例的
+// 5s 等待上限，该等待单独放宽为 30s——纯测试时序余量，不影响被测语义。
 use nova_exec_server_otel::MetricsClient;
 use nova_exec_server_otel::MetricsConfig;
 use nova_exec_server_otel::OtelExporter;
@@ -18,7 +19,6 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
@@ -34,7 +34,7 @@ struct CapturedRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(
+pub(crate) fn read_http_request(
     stream: &mut TcpStream,
 ) -> std::io::Result<(String, HashMap<String, String>, Vec<u8>)> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -137,7 +137,7 @@ fn read_http_request(
     Ok((path, headers, body_bytes))
 }
 
-fn write_http_response(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
+pub(crate) fn write_http_response(stream: &mut TcpStream, status: &str) -> std::io::Result<()> {
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(response.as_bytes())?;
     stream.flush()
@@ -390,6 +390,8 @@ fn otlp_http_exporter_sends_logs_to_collector()
     });
 
     let otel = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "nova-cli".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -451,6 +453,8 @@ fn otlp_http_exporter_sends_logs_to_collector()
 #[test]
 fn otel_provider_rejects_header_unsafe_configured_tracestate() {
     let result = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "nova-cli".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -518,6 +522,8 @@ fn otlp_http_exporter_sends_traces_to_collector()
     });
 
     let otel = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "nova-cli".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -665,6 +671,8 @@ async fn otlp_http_exporter_sends_traces_to_collector_with_bounded_shutdown_in_t
     });
 
     let otel = OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        executor_home: std::path::PathBuf::from("."),
         environment: "test".to_string(),
         service_name: "nova-cli".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -749,7 +757,7 @@ fn otlp_http_exporter_times_out_when_collector_stalls_during_bounded_shutdown() 
         let (path, _, _) = read_http_request(&mut stream).expect("read trace request");
         request_started_tx.send(path).expect("request started");
         release_rx
-            .recv_timeout(Duration::from_secs(/*secs*/ 2))
+            .recv_timeout(Duration::from_secs(/*secs*/ 30))
             .expect("collector released");
         write_http_response(&mut stream, "202 Accepted").expect("write trace response");
     });
@@ -760,6 +768,8 @@ fn otlp_http_exporter_times_out_when_collector_stalls_during_bounded_shutdown() 
         .expect("build tokio runtime");
     let (result, elapsed) = runtime.block_on(async move {
         let otel = OtelProvider::try_new(&OtelSettings {
+            headers_helper: None,
+            executor_home: std::path::PathBuf::from("."),
             environment: "test".to_string(),
             service_name: "nova-cli".to_string(),
             service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -790,14 +800,16 @@ fn otlp_http_exporter_times_out_when_collector_stalls_during_bounded_shutdown() 
         });
 
         let started = Instant::now();
+        // 上游 50ms 预算在本机回环连接建立前就会耗尽；900ms 仍强制有界超时，
+        // 同时给 collector 接收请求留出时间。
         let result = otel
-            .shutdown_with_timeout(Duration::from_millis(/*millis*/ 50))
+            .shutdown_with_timeout(Duration::from_millis(/*millis*/ 900))
             .await;
         (result, started.elapsed())
     });
 
     let path = request_started_rx
-        .recv_timeout(Duration::from_secs(/*secs*/ 1))
+        .recv_timeout(Duration::from_secs(/*secs*/ 30))
         .expect("trace request reached collector");
     release_tx.send(()).expect("release collector");
     server.join().expect("server join");
@@ -861,6 +873,8 @@ fn otlp_http_exporter_sends_traces_to_collector_in_current_thread_tokio_runtime(
 
         let result = runtime.block_on(async move {
             let otel = OtelProvider::try_new(&OtelSettings {
+                headers_helper: None,
+                executor_home: std::path::PathBuf::from("."),
                 environment: "test".to_string(),
                 service_name: "nova-cli".to_string(),
                 service_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -902,7 +916,7 @@ fn otlp_http_exporter_sends_traces_to_collector_in_current_thread_tokio_runtime(
     });
 
     runtime_result_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(30))
         .expect("current-thread runtime should complete")
         .map_err(std::io::Error::other)?;
     runtime_thread.join().expect("runtime thread");

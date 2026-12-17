@@ -43,7 +43,6 @@ use tokio::time::Instant;
 use crate::FileSystemSandboxContext;
 use crate::local_process::apply_exec_metadata;
 use crate::local_process::shell_environment_policy;
-use crate::process_sandbox::PreparedExecRequest;
 use crate::protocol::ExecEnvPolicy;
 use crate::protocol::ExecParams;
 use crate::protocol::ShellSnapshotRequest;
@@ -51,6 +50,7 @@ use crate::rpc::internal_error;
 use crate::rpc::invalid_params;
 use crate::shell_snapshot_process::SnapshotCapture;
 use crate::telemetry::ExecServerTelemetry;
+use nova_exec_server_sandboxing::WrappedSandboxCommand;
 
 const MAX_CACHED_SNAPSHOTS: usize = 16;
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
@@ -115,7 +115,7 @@ impl ShellSnapshotCache {
     pub(crate) async fn prepare(
         &self,
         params: &ExecParams,
-        prepared: &mut PreparedExecRequest,
+        prepared: &mut WrappedSandboxCommand,
         telemetry: &ExecServerTelemetry,
     ) -> Result<Option<File>, JSONRPCErrorError> {
         let Some(request) = params.shell_snapshot.as_ref() else {
@@ -127,11 +127,11 @@ impl ShellSnapshotCache {
             )));
         }
 
-        if params.argv.len() < 3
-            || params.argv[0] != request.shell.path
-            || params.argv[1] != "-lc"
-            || !prepared.command.ends_with(&params.argv)
+        if params.argv.len() < 3 || params.argv[0] != request.shell.path || params.argv[1] != "-lc"
         {
+            return Ok(None);
+        }
+        if !prepared.supports_shell_snapshot(&params.argv) {
             return Ok(None);
         }
 
@@ -145,6 +145,7 @@ impl ShellSnapshotCache {
                 )));
             }
         };
+        let sandbox = prepared.backend();
 
         // 对位 codex 588f616e8b：从缓存查找前开始计快照等待时间
         let wait_started_at = std::time::Instant::now();
@@ -213,7 +214,7 @@ impl ShellSnapshotCache {
                     ("purpose", "execution"),
                     ("attempt", &attempt),
                     ("shell", request.shell.name.as_str()),
-                    ("sandbox", prepared.sandbox.as_metric_tag()),
+                    ("sandbox", sandbox.as_metric_tag()),
                 ],
             );
             result.map_err(|(_, error)| error)
@@ -263,28 +264,24 @@ impl ShellSnapshotCache {
             None
         };
 
+        let Some((flag, script, env)) = prepared.shell_snapshot_replay_mut(&params.argv) else {
+            return Ok(None);
+        };
         let request_overrides = params
             .env
             .iter()
-            .map(|(name, value)| {
-                (
-                    name.clone(),
-                    prepared.env.get(name).unwrap_or(value).clone(),
-                )
-            })
+            .map(|(name, value)| (name.clone(), env.get(name).unwrap_or(value).clone()))
             .collect::<HashMap<_, _>>();
-        prepared.env.extend(
+        env.extend(
             snapshot
                 .environment
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
-        prepared.env.extend(request_overrides);
+        env.extend(request_overrides);
         // 对位 codex 9b738582b1：快照回放后再应用执行元数据，覆盖快照中的陈旧 ID
-        apply_exec_metadata(&mut prepared.env, params.metadata.as_ref());
-        prepared
-            .env
-            .retain(|name, _| !shell_environment::is_non_inheritable_env_var(name));
+        apply_exec_metadata(env, params.metadata.as_ref());
+        env.retain(|name, _| !shell_environment::is_non_inheritable_env_var(name));
 
         // 对位 codex 39f4277087：文件回放走 `. /dev/fd/N`；环境回放保持 60KiB
         // 切块经 eval 恢复
@@ -303,7 +300,7 @@ impl ShellSnapshotCache {
                     "__NOVA_EXEC_SERVER_SHELL_SNAPSHOT_STATE_{}",
                     state_variables.len()
                 );
-                prepared.env.insert(name.clone(), chunk.to_string());
+                env.insert(name.clone(), chunk.to_string());
                 state_variables.push(name);
                 state = remaining;
             }
@@ -314,32 +311,18 @@ impl ShellSnapshotCache {
             let state_variables = state_variables.join(" ");
             format!("eval \"unset {state_variables}\n{state_expansion}\"")
         };
-        let shell_start = prepared.command.len() - params.argv.len();
         // Automatic startup files run before the restoration script and could
         // reintroduce environment variables that the snapshot already filtered.
-        // bash 需要 --norc：沙箱包装链的 stdin 是 socket，bash 的 rshd 检测会把
-        // 非交互非登录执行误判为 rshd 启动而自动 source ~/.bashrc，让用户 rc 中
-        // 的别名/函数重定义（如遮蔽 unset）污染快照恢复——恢复必须从纯净状态开始。
-        let (norc, shell_flag, startup) = match shell_type {
-            ShellType::Bash => (true, "-pc", "set +o privileged\n"),
-            ShellType::Zsh => (false, "-fc", "setopt RCS\n"),
-            ShellType::Sh => (false, "-c", ""),
+        let (shell_flag, startup) = match shell_type {
+            ShellType::Bash => ("-pc", "set +o privileged\n"),
+            ShellType::Zsh => ("-fc", "setopt RCS\n"),
+            ShellType::Sh => ("-c", ""),
             ShellType::PowerShell | ShellType::Cmd => unreachable!(),
         };
-        let restore_script = format!(
-            "{startup}if ! {restore} >/dev/null; then printf 'failed to restore shell snapshot\\n' >&2; fi\n{}",
-            params.argv[2]
+        *flag = shell_flag.to_string();
+        *script = format!(
+            "{startup}if ! {restore} >/dev/null; then printf 'failed to restore shell snapshot\\n' >&2; fi\n{script}"
         );
-        if norc {
-            prepared
-                .command
-                .insert(shell_start + 1, "--norc".to_string());
-            prepared.command[shell_start + 2] = shell_flag.to_string();
-            prepared.command[shell_start + 3] = restore_script;
-        } else {
-            prepared.command[shell_start + 1] = shell_flag.to_string();
-            prepared.command[shell_start + 2] = restore_script;
-        }
 
         // 对位 codex 588f616e8b：选中快照回放计一次 used 观测
         telemetry.shell_snapshot_command(wait, availability, "used");
@@ -356,7 +339,7 @@ impl ShellSnapshotCache {
 )]
 async fn capture_snapshot(
     params: &ExecParams,
-    prepared: &PreparedExecRequest,
+    prepared: &WrappedSandboxCommand,
     shell_type: ShellType,
 ) -> CaptureResult {
     let mut script = snapshot_source_capture_script(
@@ -403,30 +386,22 @@ async fn capture_snapshot(
     } else {
         format!("printf '\\0%s\\0%s\\0' '{SOURCE_MARKER}' 0\n{script}")
     };
-    let shell_start = prepared.command.len() - params.argv.len();
-    let mut argv = prepared.command.clone();
-    argv[shell_start + 2] = script;
-    let (program, args) = argv.split_first().ok_or_else(|| {
-        (
-            "missing_command",
-            internal_error("missing shell snapshot command".to_string()),
-        )
-    })?;
-
-    let mut command = Command::new(program);
+    // Capture replaces only the inner shell script. Replay keeps this same sandbox and proxy.
+    let command = prepared
+        .shell_snapshot_capture_command(&params.argv, &script)
+        .ok_or_else(|| {
+            (
+                "missing_command",
+                internal_error("missing shell snapshot command".to_string()),
+            )
+        })?;
+    let mut command = Command::from(command);
     command
-        .args(args)
-        .current_dir(prepared.cwd.as_path())
-        .env_clear()
-        .envs(&prepared.env)
         // 对位 codex 9b738582b1：调用 ID 不进捕获进程环境
         .env_remove(NOVA_EXEC_SERVER_TOOL_CALL_ID_ENV_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(arg0) = &prepared.arg0 {
-        command.arg0(arg0);
-    }
     if let Some(probe) = &probe {
         let fd = probe.as_raw_fd();
         // SAFETY: the caller owns the CLOEXEC reader through spawn. This only

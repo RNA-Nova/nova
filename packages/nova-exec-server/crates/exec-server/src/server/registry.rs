@@ -19,6 +19,7 @@ use crate::protocol::FS_CANONICALIZE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
 use crate::protocol::FS_COPY_METHOD;
 use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_GET_METADATA_BATCH_METHOD;
 use crate::protocol::FS_GET_METADATA_METHOD;
 use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
@@ -26,10 +27,13 @@ use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_READ_FILE_METHOD;
 use crate::protocol::FS_REMOVE_METHOD;
 use crate::protocol::FS_WALK_METHOD;
+use crate::protocol::FS_WATCH_MISSING_METHOD;
 use crate::protocol::FS_WRITE_BLOCK_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
 use crate::protocol::FsCloseParams;
+use crate::protocol::FsGetMetadataBatchParams;
 use crate::protocol::FsReadBlockParams;
+use crate::protocol::FsWatchMissingParams;
 use crate::protocol::FsWriteBlockParams;
 use crate::protocol::HTTP_REQUEST_METHOD;
 use crate::protocol::HttpRequestParams;
@@ -44,6 +48,7 @@ use crate::protocol::WireExecParams;
 use crate::protocol::WireFsCanonicalizeParams;
 use crate::protocol::WireFsCopyParams;
 use crate::protocol::WireFsCreateDirectoryParams;
+use crate::protocol::WireFsGetMetadataBatchParams;
 use crate::protocol::WireFsGetMetadataParams;
 use crate::protocol::WireFsOpenParams;
 use crate::protocol::WireFsReadDirectoryParams;
@@ -176,6 +181,19 @@ pub(crate) fn build_router() -> RpcRouter<ExecServerHandler> {
         |handler: Arc<ExecServerHandler>, params: WireFsCreateDirectoryParams| async move {
             let params = params.try_into_request(resolve_filesystem_sandbox)?;
             handler.fs_create_directory(params).await
+        },
+    );
+    router.request(
+        FS_WATCH_MISSING_METHOD,
+        |handler: Arc<ExecServerHandler>, params: FsWatchMissingParams| async move {
+            handler.fs_watch_missing(params).await
+        },
+    );
+    router.request(
+        FS_GET_METADATA_BATCH_METHOD,
+        |handler: Arc<ExecServerHandler>, params: WireFsGetMetadataBatchParams| async move {
+            let params = params.try_into_request(resolve_filesystem_sandbox)?;
+            handler.fs_get_metadata_batch(params).await
         },
     );
     router.request(

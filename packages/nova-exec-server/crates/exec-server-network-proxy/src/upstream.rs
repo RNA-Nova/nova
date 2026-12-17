@@ -1,13 +1,7 @@
-//! 上行连接客户端（移植自 codex network-proxy `upstream.rs`）。
-//!
-//! 裁点：`direct_with_tls_root_store` / `from_env_proxy_with_tls_root_store` 两个
-//! 自定义根证书构造器服务于 MITM（伪造站点证书的可信校验），第一期未移植 MITM，
-//! 一并裁掉；对应测试 `mitm_upstream_client_trusts_startup_custom_ca` 亦裁。
-
 use crate::connect_policy::TargetCheckedTcpConnector;
 use crate::connect_policy::is_non_public_target;
 use crate::policy::is_private_network_ip;
-use crate::runtime::NetworkProxyState;
+use crate::state::NetworkProxyState;
 use nova_exec_server_utils_rustls_provider::ensure_rustls_crypto_provider;
 use rama_core::Layer;
 use rama_core::Service;
@@ -17,14 +11,17 @@ use rama_core::error::OpaqueError;
 use rama_core::extensions::ExtensionsMut;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::service::BoxService;
+use rama_core::service::service_fn;
 use rama_http::Body;
+use rama_http::HeaderName;
+use rama_http::HeaderValue;
 use rama_http::Request;
 use rama_http::Response;
 use rama_http::Version;
 use rama_http::layer::version_adapter::RequestVersionAdapter;
 use rama_http_backend::client::HttpClientService;
 use rama_http_backend::client::HttpConnector;
-use rama_http_backend::client::proxy::layer::HttpProxyConnectorLayer;
+use rama_http_backend::client::proxy::layer::HttpProxyConnector;
 use rama_net::address::Host;
 use rama_net::address::HostWithPort;
 use rama_net::address::ProxyAddress;
@@ -42,16 +39,35 @@ use tracing::warn;
 #[cfg(target_os = "macos")]
 use rama_unix::client::UnixConnector;
 
+const TOOL_CALL_HEADER: HeaderName = HeaderName::from_static("x-openai-internal-tool-call-id");
+
+#[derive(Clone)]
+struct ToolCallAttribution {
+    endpoint: ProxyAddress,
+    call_id: HeaderValue,
+}
+
+impl ToolCallAttribution {
+    fn call_id_for(&self, proxy: &ProxyAddress) -> Option<HeaderValue> {
+        let http = &rama_net::Protocol::HTTP;
+        (self.endpoint.address == proxy.address
+            && self.endpoint.protocol.as_ref().unwrap_or(http)
+                == proxy.protocol.as_ref().unwrap_or(http))
+        .then(|| self.call_id.clone())
+    }
+}
+
 #[derive(Clone, Default)]
 struct ProxyConfig {
     http: Option<ProxyAddress>,
     https: Option<ProxyAddress>,
     all: Option<ProxyAddress>,
     proxy_private_ips_via_upstream: bool,
+    attribution: Option<ToolCallAttribution>,
 }
 
 impl ProxyConfig {
-    fn from_env(proxy_private_ips_via_upstream: bool) -> Self {
+    fn from_env(state: &NetworkProxyState) -> Self {
         let http = read_proxy_env(&["HTTP_PROXY", "http_proxy"]);
         let https = read_proxy_env(&["HTTPS_PROXY", "https_proxy"]);
         let all = read_proxy_env(&["ALL_PROXY", "all_proxy"]);
@@ -59,7 +75,19 @@ impl ProxyConfig {
             http,
             https,
             all,
-            proxy_private_ips_via_upstream,
+            proxy_private_ips_via_upstream: state.proxy_private_ips_via_upstream,
+            attribution: state
+                .process_log_metadata
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| {
+                    let endpoint =
+                        read_proxy_env(&["NOVA_EXEC_SERVER_TOOL_CALL_ATTRIBUTION_PROXY"])?;
+                    Some(ToolCallAttribution {
+                        endpoint,
+                        call_id: HeaderValue::from_str(id).ok()?,
+                    })
+                }),
         }
     }
 
@@ -75,8 +103,6 @@ impl ProxyConfig {
     }
 
     fn proxy_for_target(&self, target: &HostWithPort, is_secure: bool) -> Option<ProxyAddress> {
-        // 对位 codex 39f4277087：执行宿主显式开启时，私网单播地址（VPN 场景）
-        // 也允许走上行代理；loopback/链路本地等特用地址仍强制直连。
         let proxy_private_ip = self.proxy_private_ips_via_upstream
             && matches!(&target.host, Host::Address(ip) if is_private_network_ip(*ip));
         if is_non_public_target(&target.host) && !proxy_private_ip {
@@ -118,9 +144,15 @@ fn read_proxy_env(keys: &[&str]) -> Option<ProxyAddress> {
 pub(crate) fn proxy_for_connect(
     target: &HostWithPort,
     state: &NetworkProxyState,
-) -> Option<ProxyAddress> {
-    ProxyConfig::from_env(state.proxy_private_ips_via_upstream)
-        .proxy_for_target(target, /*is_secure*/ true)
+) -> (Option<ProxyAddress>, Option<HeaderValue>) {
+    let config = ProxyConfig::from_env(state);
+    let proxy = config.proxy_for_target(target, /*is_secure*/ true);
+    let call_id = config
+        .attribution
+        .as_ref()
+        .zip(proxy.as_ref())
+        .and_then(|(attribution, proxy)| attribution.call_id_for(proxy));
+    (proxy, call_id)
 }
 
 #[derive(Clone)]
@@ -144,7 +176,7 @@ impl UpstreamClient {
 
     pub(crate) fn from_env_proxy(state: Arc<NetworkProxyState>) -> Self {
         Self::new(
-            ProxyConfig::from_env(state.proxy_private_ips_via_upstream),
+            ProxyConfig::from_env(&state),
             TargetCheckedTcpConnector::new(state),
             client_root_certs(),
         )
@@ -164,7 +196,8 @@ impl UpstreamClient {
         transport: TargetCheckedTcpConnector,
         tls_root_store: Arc<rustls::RootCertStore>,
     ) -> Self {
-        let connector = build_http_connector(transport, tls_root_store);
+        let connector =
+            build_http_connector(transport, tls_root_store, proxy_config.attribution.clone());
         Self {
             connector,
             proxy_config,
@@ -196,7 +229,14 @@ impl Service<Request<Body>> for UpstreamClient {
             ),
             None => info!("HTTP upstream route selected (target={authority}, route=direct)"),
         }
+        req.headers_mut().remove(TOOL_CALL_HEADER);
         if let Some(proxy) = proxy {
+            if request_context.is_some_and(|ctx| ctx.protocol == rama_net::Protocol::HTTP)
+                && let Some(attribution) = &self.proxy_config.attribution
+                && let Some(id) = attribution.call_id_for(&proxy)
+            {
+                req.headers_mut().insert(TOOL_CALL_HEADER, id);
+            }
             req.extensions_mut().insert(proxy);
         }
 
@@ -244,16 +284,36 @@ impl Service<Request<Body>> for UpstreamClient {
     }
 }
 
+pub(crate) fn upstream_proxy_connector(
+    transport: TargetCheckedTcpConnector,
+    connect_call_id: Option<HeaderValue>,
+) -> HttpProxyConnector<TargetCheckedTcpConnector> {
+    let mut connector = HttpProxyConnector::optional(transport);
+    if let Some(id) = connect_call_id {
+        connector.set_custom_header(TOOL_CALL_HEADER, id);
+    }
+    connector
+}
+
 fn build_http_connector(
     transport: TargetCheckedTcpConnector,
     tls_root_store: Arc<rustls::RootCertStore>,
+    attribution: Option<ToolCallAttribution>,
 ) -> BoxService<
     Request<Body>,
     EstablishedClientConnection<HttpClientService<Body>, Request<Body>>,
     BoxError,
 > {
     ensure_rustls_crypto_provider();
-    let proxy = HttpProxyConnectorLayer::optional().into_layer(transport);
+    let proxy = service_fn(move |req: Request<Body>| {
+        // Rama uses custom connector headers only on its outbound CONNECT.
+        let call_id = attribution
+            .as_ref()
+            .zip(req.extensions().get::<ProxyAddress>())
+            .and_then(|(attribution, proxy)| attribution.call_id_for(proxy));
+        let connector = upstream_proxy_connector(transport.clone(), call_id);
+        async move { connector.serve(req).await }
+    });
     let client_config = rustls::ClientConfig::builder_with_protocol_versions(rustls::ALL_VERSIONS)
         .with_root_certificates(tls_root_store)
         .with_no_client_auth();
@@ -263,8 +323,6 @@ fn build_http_connector(
     let tls = TlsConnectorLayer::auto()
         .with_connector_data(tls_config)
         .into_layer(proxy);
-    // 对位 codex 39f4277087：目标未声明版本时降到 HTTP/1.1（上游代理隧道
-    // 对 h2 先验请求的兼容性最差公因子）。
     let tls = RequestVersionAdapter::new(tls).with_default_version(Version::HTTP_11);
     let connector = HttpConnector::new(tls);
     connector.boxed()

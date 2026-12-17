@@ -11,8 +11,21 @@ doctest = false
 
 [dependencies]
 anyhow = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sigv4 = { workspace = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+globset = { workspace = true }
+rand_regex = "0.18.1"
+regex = { workspace = true }
+regex-automata = { version = "0.4.13", default-features = false, features = ["std", "syntax", "unicode", "nfa-pikevm"] }
+regex-syntax = "0.8.8"
+rustls-native-certs = { workspace = true }
+schemars = { workspace = true }
+serde_ignored = { workspace = true }
+sha2 = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # 对位 codex 529cd6b860：域名匹配已换 DomainPatternSet；上游保留 globset 仅为
 # mitm_hook.rs（nova 未镜像），故此处移除该依赖。
 serde = { workspace = true, features = ["derive"] }
@@ -23,6 +36,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 nova-exec-server-utils-absolute-path = { workspace = true }
+nova-exec-server-utils-path-uri = { workspace = true }
 nova-exec-server-utils-rustls-provider = { workspace = true }
 # 对位 codex 39f4277087 network-proxy/Cargo.toml：launch_span_context 的 SpanContext。
 opentelemetry = { workspace = true }
@@ -41,13 +55,17 @@ rama-unix = { workspace = true }
 # 对位 codex 53401a2808：macOS 原生系统解析器（补充解析器/VPN split DNS）。
 [target.'cfg(target_os = "macos")'.dependencies]
 rama-dns = { workspace = true }
+security-framework = "3"
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1"
+
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.52"
+workspace = true
 features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

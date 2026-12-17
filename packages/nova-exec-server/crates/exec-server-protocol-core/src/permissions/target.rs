@@ -1,8 +1,4 @@
 //! Executor-context policy operations that never consult controller paths or environment.
-//!
-//! 对位 codex `protocol/src/permissions/target.rs`（c53f342fec 新建；for_approved_command
-//! 随 645b683a9e 归入本模块；with_materialized_project_roots_for_path_uris 采用
-//! origin/main 的 fail-closed 形态——nova 基线已含 9e22e74e8d 的 try_materialize 重构）。
 
 use super::FileSystemAccessMode;
 use super::FileSystemPath;
@@ -12,12 +8,12 @@ use super::FileSystemSandboxPolicy;
 use super::FileSystemSandboxPolicyContext;
 use super::FileSystemSpecialPath;
 use super::InvalidDenyReadGlobBehavior;
-use super::PROJECT_ROOTS_GLOB_PATTERN_PREFIX;
 use super::PROTECTED_METADATA_PATH_NAMES;
 use super::ReadDenyMatcher;
 use super::deny_read_validator::DenyReadValidator;
 use super::deny_read_validator::has_context_read_denials;
 use super::file_system_root;
+use super::has_workspace_root_rules;
 use nova_exec_server_utils_path_uri::PathConvention;
 use nova_exec_server_utils_path_uri::PathUri;
 use std::collections::HashSet;
@@ -49,8 +45,6 @@ impl ReadDenyMatcher {
 impl FileSystemSandboxPolicy {
     /// Grants root and root-metadata write for an approved command unless explicitly denied.
     /// If a retained denial cannot be resolved or denies the root, keep the original policy.
-    ///
-    /// 对位 codex 645b683a9e：deny 保留语义（原住 permissions.rs，随目录对位迁入）。
     pub fn for_approved_command(&self, context: &FileSystemSandboxPolicyContext<'_>) -> Self {
         if self.kind != FileSystemSandboxKind::Restricted {
             return self.clone();
@@ -62,20 +56,7 @@ impl FileSystemSandboxPolicy {
             FileSystemAccessMode::Write,
         )]);
         approved.preserve_deny_read_restrictions_from(self);
-        if context.workspace_roots.is_empty()
-            && approved.entries.iter().any(|entry| {
-                matches!(
-                    &entry.path,
-                    FileSystemPath::Special {
-                        value: FileSystemSpecialPath::ProjectRoots { .. }
-                    }
-                ) || matches!(
-                    &entry.path,
-                    FileSystemPath::GlobPattern { pattern }
-                        if pattern.starts_with(PROJECT_ROOTS_GLOB_PATTERN_PREFIX)
-                )
-            })
-        {
+        if context.workspace_roots.is_empty() && has_workspace_root_rules(&approved.entries) {
             return self.clone();
         }
         let Some(mut approved) =
@@ -153,8 +134,6 @@ impl FileSystemSandboxPolicy {
     /// Returns explicitly denied roots using only the selected executor's paths.
     /// A filesystem-root denial is omitted so it does not obscure narrower readable paths.
     /// Fails rather than omit a denied temporary directory the executor did not report.
-    ///
-    /// 对位 codex 39f4277087 `permissions/target.rs` 同名方法。
     pub fn get_unreadable_roots_with_context(
         &self,
         context: &FileSystemSandboxPolicyContext<'_>,

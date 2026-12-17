@@ -1,6 +1,4 @@
 //! Regression coverage for remote path matching and managed-denial enforcement.
-//!
-//! 对位 codex c53f342fec `protocol/src/permissions/target_tests.rs`。
 
 use super::*;
 use crate::permissions::FileSystemAccessMode;
@@ -249,7 +247,6 @@ fn slash_tmp_denials_follow_the_executor_convention() {
 }
 
 /// Full-disk read policy shares the native check and ignores `:slash_tmp` only on Windows.
-/// （对位 codex a4ee536f01 同名测试）
 #[test]
 fn full_disk_read_policy_uses_the_executor_convention() {
     use FileSystemAccessMode::Read;
@@ -440,9 +437,6 @@ fn materializing_legacy_home_relative_workspace_denials_removes_all_grants() {
                             &native_root,
                         )),
                 );
-                materialized.push(policy.with_materialized_project_roots_for_workspace_roots(
-                    std::slice::from_ref(&native_root),
-                ));
             }
             for policy in materialized {
                 assert_eq!(policy, FileSystemSandboxPolicy::restricted(Vec::new()));

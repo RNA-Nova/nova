@@ -1,6 +1,6 @@
 // 对位 codex origin/main `websocket_pong_watchdog.rs`（整文件移植）。
-// 上游接线点在 nova 未镜像的 relay/remote 面（noise_relay/harness.rs、
-// relay.rs、relay_writer.rs），本模块当前仅自用测试覆盖。
+// 接线点与上游一致：noise_relay/harness.rs、relay.rs、relay_writer.rs 均已
+// 接入（此前的"仅自用测试"注释已过期）。
 use std::time::Duration;
 
 use tokio::time::Instant;

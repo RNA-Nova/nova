@@ -96,7 +96,9 @@ async fn exec_server_starts_process_over_websocket() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ordinary requests run one at a time when concurrent processing is not enabled.
+/// Ordinary requests run one at a time by default.
+/// （对位上游 exec_server_runs_ordinary_requests_serially_by_default：不传
+/// 并发参数——显式传 1 会让默认值回退无法被本测试发现。）
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_server_runs_ordinary_requests_serially_by_default() -> anyhow::Result<()> {
     let temporary_directory = tempfile::tempdir()?;
@@ -214,8 +216,9 @@ async fn exec_server_runs_ordinary_requests_serially_by_default() -> anyhow::Res
     };
     assert_eq!(id, queued_environment_info_id);
     let mut expected_environment_info = EnvironmentInfo::local();
-    // 服务端经 local_environment_info 盖印 crate 版本（对位 codex release_version）。
-    expected_environment_info.executor_version = env!("CARGO_PKG_VERSION").to_string();
+    // 服务端经 local_environment_info 盖印安装布局版本（对位 codex
+    // release_version）——开发构建（无 manifest）回退 "0.0.0"。
+    expected_environment_info.executor_version = "0.0.0".to_string();
     expected_environment_info.temporary_directories = Some(vec![PathUri::from_host_native_path(
         temporary_directory.path(),
     )?]);

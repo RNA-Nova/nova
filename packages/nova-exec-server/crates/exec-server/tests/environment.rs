@@ -21,9 +21,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-/// 对位 codex 39f4277087 tests/environment.rs 同名用例：经注册表准备的远程环境
-/// 走配置的系统代理（nova 的注册表条目住 `<config home>/config.toml` 顶层三键，
-/// 而非独立 environments.toml——词表差异见 environment_toml.rs 文件头）。
+/// 对位 codex tests/environment.rs 同名用例：经注册表准备的远程环境
+/// 走配置的系统代理，注册表条目住 `<config home>/environments.toml`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(remote_exec_server)]
 async fn prepared_remote_environment_uses_configured_system_proxy() -> anyhow::Result<()> {
@@ -67,9 +66,9 @@ async fn prepared_remote_environment_uses_configured_system_proxy() -> anyhow::R
 
     let config_home = tempfile::tempdir()?;
     std::fs::write(
-        config_home.path().join("config.toml"),
+        config_home.path().join("environments.toml"),
         format!(
-            "default_environment = \"{REMOTE_ENVIRONMENT_ID}\"\ninclude_local = false\n\n[[environments]]\nid = \"{REMOTE_ENVIRONMENT_ID}\"\nurl = \"{websocket_url}\"\n"
+            "default = \"{REMOTE_ENVIRONMENT_ID}\"\ninclude_local = false\n\n[[environments]]\nid = \"{REMOTE_ENVIRONMENT_ID}\"\nurl = \"{websocket_url}\"\n"
         ),
     )?;
 

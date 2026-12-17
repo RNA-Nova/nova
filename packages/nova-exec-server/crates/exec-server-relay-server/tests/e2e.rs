@@ -95,10 +95,15 @@ async fn nova_registry_rendezvous_and_noise_endpoints_execute_a_real_process() {
     .expect("connect provider");
     let identity = NoiseChannelIdentity::generate().expect("harness identity");
     let mut client = None;
+    let mut last_connect_error = "no connection attempt completed".to_string();
     for _ in 0..100 {
-        let Ok(bundle) = provider.connect_bundle(identity.public_key()).await else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
+        let bundle = match provider.connect_bundle(identity.public_key()).await {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                last_connect_error = format!("connect bundle: {error}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
         };
         match ExecServerClient::connect_noise_rendezvous(NoiseRendezvousConnectArgs {
             bundle,
@@ -115,10 +120,14 @@ async fn nova_registry_rendezvous_and_noise_endpoints_execute_a_real_process() {
                 client = Some(connected);
                 break;
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => {
+                last_connect_error = format!("Noise rendezvous: {error}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
     }
-    let client = client.expect("connect harness through real Relay");
+    let client = client
+        .unwrap_or_else(|| panic!("connect harness through real Relay: {last_connect_error}"));
     client.environment_info().await.expect("environment info");
     let process_id = ProcessId::new("relay-process");
     client

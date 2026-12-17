@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn equivalent_cwd_spellings_share_workspace_sid_key() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let sandbox_home = temp.path().join("sandbox-home");
+        let sandbox_home = temp.path().join("nova-home");
         std::fs::create_dir_all(&sandbox_home).expect("create nova home");
 
         let workspace = temp.path().join("WorkspaceRoot");
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn write_roots_get_path_scoped_sids() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let sandbox_home = temp.path().join("sandbox-home");
+        let sandbox_home = temp.path().join("nova-home");
         std::fs::create_dir_all(&sandbox_home).expect("create nova home");
 
         let workspace = temp.path().join("workspace");

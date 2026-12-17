@@ -25,7 +25,7 @@ use crate::package_lifecycle::PackageLifecycle;
 #[cfg(debug_assertions)]
 pub(super) fn foreground_owner(
     mut record: crate::installation_record::InstallationRecord,
-    _token: crate::ipc::OwnedHandle,
+    _token: std::os::windows::io::OwnedHandle,
     runtime: nova_exec_server_windows_sandbox::SetupRuntime,
 ) -> Result<crate::installation_record::InstallationRecord> {
     let _lock =

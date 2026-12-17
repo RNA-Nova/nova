@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -63,11 +64,33 @@ def test_macos_layout_and_archive_are_deterministic(tmp_path):
         names = set(archive.namelist())
     assert names == {
         "SHA256SUMS",
+        "bin/",
         "bin/nova-exec-server",
         "nova-package.json",
+        "nova-path/",
         "nova-path/fd",
         "nova-path/rg",
+        "nova-resources/",
     }
+
+    assert "nova-resources/" in names
+
+
+def test_tar_archive_preserves_empty_resources_dir(tmp_path):
+    spec = target_spec("aarch64-apple-darwin")
+    package_dir = tmp_path / "package"
+    build_package_dir(
+        package_dir,
+        version="0.1.0",
+        target=spec,
+        inputs=_inputs(tmp_path, spec),
+    )
+    archive_path = create_archive(package_dir, tmp_path / "package.tar.gz")
+
+    unpacked = tmp_path / "unpacked-tar"
+    with tarfile.open(archive_path, "r:gz") as archive:
+        archive.extractall(unpacked)
+    validate_package_dir(unpacked, version="0.1.0", target=spec)
 
 
 def test_windows_layout_uses_exe_suffix_and_helpers(tmp_path):
@@ -86,6 +109,31 @@ def test_windows_layout_uses_exe_suffix_and_helpers(tmp_path):
     assert (package_dir / "nova-path" / "fd.exe").is_file()
     assert (package_dir / "nova-resources" / "nova-command-runner.exe").is_file()
     assert (package_dir / "nova-resources" / "nova-windows-sandbox-setup.exe").is_file()
+    for filename in (
+        "nova-exec-install.ps1",
+        "nova-exec-uninstall.ps1",
+        "start-nova-exec-agent.ps1",
+        "start-nova-exec-agent.vbs",
+    ):
+        assert (package_dir / "install" / filename).is_file()
+
+
+def test_windows_archive_roundtrips_with_installer(tmp_path):
+    spec = target_spec("x86_64-pc-windows-msvc")
+    package_dir = tmp_path / "windows"
+    build_package_dir(
+        package_dir,
+        version="0.1.0",
+        target=spec,
+        inputs=_inputs(tmp_path, spec),
+    )
+    archive_path = create_archive(package_dir, tmp_path / "windows.zip")
+
+    unpacked = tmp_path / "unpacked-windows"
+    with zipfile.ZipFile(archive_path) as archive:
+        archive.extractall(unpacked)
+    validate_package_dir(unpacked, version="0.1.0", target=spec)
+    assert (unpacked / "install" / "nova-exec-install.ps1").is_file()
 
 
 def test_linux_requires_bwrap(tmp_path):

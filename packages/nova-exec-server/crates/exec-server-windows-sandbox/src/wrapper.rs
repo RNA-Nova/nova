@@ -1,4 +1,4 @@
-//! Internal `nova-exec-server --run-as-windows-sandbox` wrapper.
+//! Internal `nova.exe --run-as-windows-sandbox` wrapper.
 //!
 //! This gives direct-spawn callers an argv-shaped Windows sandbox launcher,
 //! analogous to the macOS seatbelt and Linux sandbox wrapper paths. The wrapper
@@ -30,10 +30,10 @@ use nova_exec_server_protocol_core::models::PermissionProfile;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use windows_sys::Win32::Foundation::CloseHandle;
 
-pub const NOVA_EXEC_SERVER_WINDOWS_SANDBOX_ARG1: &str = "--run-as-windows-sandbox";
+pub const NOVA_WINDOWS_SANDBOX_ARG1: &str = "--run-as-windows-sandbox";
 
 const COMMAND_CWD_FLAG: &str = "--command-cwd";
-const NOVA_HOME_FLAG: &str = "--nova-home";
+const NOVA_EXEC_SERVER_HOME_FLAG: &str = "--nova-home";
 const DENY_READ_PATHS_JSON_FLAG: &str = "--deny-read-paths-json";
 const DENY_WRITE_PATHS_JSON_FLAG: &str = "--deny-write-paths-json";
 const ENV_JSON_FLAG: &str = "--env-json";
@@ -73,8 +73,8 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
     let env_json = serde_json::to_string(env_map)
         .unwrap_or_else(|err| panic!("failed to serialize env: {err}"));
     let mut args = vec![
-        NOVA_EXEC_SERVER_WINDOWS_SANDBOX_ARG1.to_string(),
-        NOVA_HOME_FLAG.to_string(),
+        NOVA_WINDOWS_SANDBOX_ARG1.to_string(),
+        NOVA_EXEC_SERVER_HOME_FLAG.to_string(),
         sandbox_home.to_string_lossy().into_owned(),
         COMMAND_CWD_FLAG.to_string(),
         command_cwd.as_path().to_string_lossy().into_owned(),
@@ -247,7 +247,7 @@ pub fn create_windows_sandbox_command_args_for_permission_profile(
     if crate::launch_environment::needs_environment(&payload) {
         crate::environment_transport::encode(&payload, env_map)?;
         return Ok(vec![
-            NOVA_EXEC_SERVER_WINDOWS_SANDBOX_ARG1.to_string(),
+            NOVA_WINDOWS_SANDBOX_ARG1.to_string(),
             crate::launch_environment::ARG.to_string(),
         ]);
     }
@@ -367,7 +367,9 @@ fn parse_windows_sandbox_wrapper_args(args: Vec<String>) -> Result<WindowsSandbo
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            NOVA_HOME_FLAG => sandbox_home = Some(PathBuf::from(next_flag_value(&mut args, &arg)?)),
+            NOVA_EXEC_SERVER_HOME_FLAG => {
+                sandbox_home = Some(PathBuf::from(next_flag_value(&mut args, &arg)?))
+            }
             COMMAND_CWD_FLAG => {
                 command_cwd = Some(absolute_path_arg(next_flag_value(&mut args, &arg)?, &arg)?);
             }
@@ -425,10 +427,11 @@ fn parse_windows_sandbox_wrapper_args(args: Vec<String>) -> Result<WindowsSandbo
         }
     }
 
-    let sandbox_home = sandbox_home.ok_or_else(|| anyhow!("missing required {NOVA_HOME_FLAG}"))?;
+    let sandbox_home =
+        sandbox_home.ok_or_else(|| anyhow!("missing required {NOVA_EXEC_SERVER_HOME_FLAG}"))?;
     if !sandbox_home.is_absolute() {
         bail!(
-            "{NOVA_HOME_FLAG} must be absolute: {}",
+            "{NOVA_EXEC_SERVER_HOME_FLAG} must be absolute: {}",
             sandbox_home.display()
         );
     }

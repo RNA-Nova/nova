@@ -156,7 +156,6 @@ impl ResolvedWindowsSandboxPermissions {
         env_map: &HashMap<String, String>,
     ) -> Vec<WindowsWritableRoot> {
         let mut file_system = self.file_system.clone();
-        // 对位 codex 7efc49b258：`:tmpdir` 改由 workload 环境解析，不再回退宿主 env
         resolve_workload_temp_paths(&mut file_system, env_map);
         file_system
             .get_writable_roots_with_cwd(cwd)
@@ -173,8 +172,6 @@ impl ResolvedWindowsSandboxPermissions {
     }
 }
 
-// 对位 codex 7efc49b258：新增 `resolve_workload_temp_paths`（替换原
-// `windows_temp_env_roots`/`has_writable_tmpdir_entry` 旧机制，删除宿主 TEMP/TMP 回退）。
 /// Replace `:tmpdir` with absolute TEMP/TMP paths from the completed Windows
 /// workload environment. Use the same key order as the child's environment
 /// block; never use host TEMP/TMP. Preserve access and missing-path rules so
@@ -258,8 +255,6 @@ mod tests {
             .collect::<std::collections::HashSet<_>>();
 
         let expected_roots = [
-            // 对位 codex 7efc49b258：`:tmpdir` 经 workload env 解析后走常规求值，
-            // 与 cwd 一样 canonicalize 后再比较
             dunce::canonicalize(&temp_dir).expect("canonicalize temp dir"),
             dunce::canonicalize(&cwd).expect("canonicalize cwd"),
         ]
@@ -269,12 +264,11 @@ mod tests {
         assert_eq!(expected_roots, roots);
     }
 
-    // 对位 codex 7efc49b258：新增回归测试——空/缺失 override 不得回退宿主 TEMP
     #[test]
     fn explicit_empty_or_missing_override_does_not_fall_back_to_temp() {
         let dir = TempDir::new().unwrap();
         let cwd = dir.path().join("work");
-        let sandbox_home = dir.path().join("sandbox-home");
+        let sandbox_home = dir.path().join("nova-home");
         let temp = dir.path().join("temp");
         for path in [&cwd, &sandbox_home, &temp] {
             std::fs::create_dir_all(path).unwrap();
@@ -315,7 +309,6 @@ mod tests {
         }
     }
 
-    // 对位 codex 7efc49b258：新增回归测试——不可用 TEMP 不得产生写能力
     #[test]
     fn unavailable_windows_temp_never_creates_write_capabilities() {
         let dir = TempDir::new().unwrap();

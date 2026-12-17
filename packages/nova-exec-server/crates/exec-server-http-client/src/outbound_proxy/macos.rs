@@ -103,7 +103,6 @@ pub(super) fn resolve(request_url: &str, origin: &RequestOrigin) -> SystemProxyD
     proxy_array_decision(&proxies, &target_url, origin)
 }
 
-// 对位 codex 3bb0a530d1（#46562）：不执行 PAC 脚本、不暴露代理 URL 的隐私安全探测。
 pub(super) fn configuration(request_url: &str) -> MacosSystemProxyConfiguration {
     let Some(target_url) = cf_url(request_url) else {
         return MacosSystemProxyConfiguration::Unavailable;

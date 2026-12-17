@@ -68,7 +68,8 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+// 首次 HTTP 客户端冷启动可能超过上游的 5s 等待；30s 仅用于防止悬挂。
+const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 type AcceptedSocket = axum::extract::ws::WebSocket;
 const SESSION_ALREADY_ATTACHED_ERROR_CODE: i64 = -32010;
@@ -153,7 +154,6 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
             "registration_id": "registration-1",
             "url": proxy.websocket_url(),
         })))
-        .expect(1)
         .mount(&registry)
         .await;
 
@@ -166,6 +166,15 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
         } else {
             NetworkPolicy::unmanaged()
         });
+    // macOS 首次读取系统 TLS 根证书可能超过注册请求的 20s 预算；先在不计时
+    // 预热请求中完成传输初始化，让本用例聚焦 Direct 接管与策略恢复。
+    let transport_warmup = MockServer::start().await;
+    let warmup_client =
+        nova_exec_server_http_client::RouteAwareClientPool::new_without_redirects_or_request_logging(
+            http_client_factory.clone(),
+            nova_exec_server_http_client::ClientRouteClass::Api,
+        );
+    warmup_client.get(transport_warmup.uri()).send().await?;
     let config = RemoteEnvironmentConfig::new_with_transport(
         registry.uri(),
         "environment-1".to_string(),
@@ -176,7 +185,7 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
     let (executor_exe, executor_linux_sandbox_exe) = common::current_test_binary_helper_paths()?;
     let runtime_paths = ExecServerRuntimePaths::new(executor_exe, executor_linux_sandbox_exe)?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let executor_task = AbortOnDropHandle::new(tokio::spawn(
+    let mut executor_task = AbortOnDropHandle::new(tokio::spawn(
         nova_exec_server::run_remote_environment_until_shutdown(
             config,
             runtime_paths,
@@ -185,9 +194,17 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
             },
         ),
     ));
-    let accepted_websocket = timeout(TEST_TIMEOUT, accepted_sockets.recv())
-        .await?
-        .context("direct executor websocket should be accepted")?;
+    let accepted_websocket = timeout(TEST_TIMEOUT, async {
+        tokio::select! {
+            accepted = accepted_sockets.recv() => {
+                accepted.context("direct executor websocket should be accepted")
+            }
+            result = &mut executor_task => {
+                anyhow::bail!("direct executor exited before connecting: {result:?}")
+            }
+        }
+    })
+    .await??;
     let manager = timeout(
         TEST_TIMEOUT,
         EnvironmentManager::from_accepted_websocket(
@@ -203,7 +220,9 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
         .context("direct executor environment should be installed")?;
 
     let expected_info = EnvironmentInfo {
-        executor_version: env!("CARGO_PKG_VERSION").to_string(),
+        // 开发构建（无安装布局 manifest）executorVersion 回退 "0.0.0"
+        // （对位上游 source build 语义，release_version 从 InstallContext 读取）。
+        executor_version: "0.0.0".to_string(),
         ..EnvironmentInfo::local()
     };
     assert_eq!(
@@ -322,7 +341,7 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
         }
         timeout(
             TEST_TIMEOUT,
-            connection_state.wait_for(|state| *state == EnvironmentConnectionState::Disconnected),
+            connection_state.wait_for(|state| *state == EnvironmentConnectionState::Recovering),
         )
         .await??;
         tokio::fs::write(&gate_path, b"").await?;
@@ -426,11 +445,23 @@ async fn accepted_websocket_interoperates_and_recovers_with_real_direct_executor
         );
     }
 
-    registry.verify().await;
     let registrations = registry
         .received_requests()
         .await
         .context("registration requests")?;
+    assert_eq!(registrations.len(), 1, "requests: {registrations:?}");
+    assert_eq!(registrations[0].method, http::Method::POST);
+    assert_eq!(
+        registrations[0].url.path(),
+        "/cloud/environment/environment-1/direct/register"
+    );
+    assert_eq!(
+        registrations[0]
+            .headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("AWS4-HMAC-SHA256 test-signature")
+    );
     assert_eq!(
         registrations[0].body,
         br#"{"transport":"direct_jsonrpc_v1"}"#

@@ -26,18 +26,19 @@ use windows_sys::Win32::Foundation::ERROR_NO_DATA;
 use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 use windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED;
 use windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT;
-// 对位 codex 580b18cb74：StartServiceW 容忍并发启动
 use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
 use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
 use windows_sys::Win32::Foundation::ERROR_SERVICE_MARKED_FOR_DELETE;
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::SC_HANDLE;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_SQOS_PRESENT;
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Services;
+use windows_sys::Win32::System::Services::SC_HANDLE;
 
+const REGISTERED_SERVICE_UNAVAILABLE: &str =
+    "app runtime provisioning service is unavailable; refusing helper fallback";
 const PROVISIONING_TIMEOUT: Duration = Duration::from_secs(120);
 const SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -163,7 +164,7 @@ fn provision(
         version: crate::PROVISIONING_PROTOCOL_VERSION,
         message: crate::ProvisioningMessage::ProvisionSandboxRequest {
             payload: crate::SandboxProvisioningRequest {
-                sandbox_home: sandbox_home
+                sandbox_home: crate::path_normalization::canonicalize_path(sandbox_home)
                     .to_str()
                     .context("sandbox provisioning home is not valid UTF-8")?
                     .to_owned(),
@@ -186,12 +187,11 @@ fn provision(
 
 fn service_unavailable() -> anyhow::Result<WindowsSandboxProvisioningOutcome> {
     if crate::registered_core_requested() {
-        bail!("app runtime provisioning service is unavailable; refusing helper fallback");
+        bail!(REGISTERED_SERVICE_UNAVAILABLE);
     }
     Ok(WindowsSandboxProvisioningOutcome::Unavailable)
 }
 
-// 对位 codex 580b18cb74：registered Core 显式 setup 前拉起已停止的服务
 /// Starts a stopped service only for explicit setup. The normal connection path
 /// waits for startup and authenticates the pipe server; SCM authorizes the start.
 pub fn start_windows_sandbox_service_for_setup() -> anyhow::Result<()> {
@@ -228,7 +228,7 @@ pub fn register_desktop_installation(sandbox_home: &Path) -> anyhow::Result<()> 
     let request = crate::FramedProvisioningMessage {
         version: crate::PROVISIONING_PROTOCOL_VERSION,
         message: crate::ProvisioningMessage::RegisterInstallationRequest {
-            sandbox_home: sandbox_home
+            sandbox_home: crate::path_normalization::canonicalize_path(sandbox_home)
                 .to_str()
                 .context("desktop home is not valid UTF-8")?
                 .to_owned(),
@@ -259,23 +259,13 @@ fn send_service_request(
     }
     let response = match exchange_request(&mut pipe, request, deadline) {
         Ok(response) => response,
-        Err(error)
-            if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut
-                ) || matches!(
-                    error.raw_os_error(),
-                    Some(code)
-                        if code == ERROR_BROKEN_PIPE as i32
-                            || code == ERROR_NO_DATA as i32
-                            || code == ERROR_PIPE_NOT_CONNECTED as i32
-                )
-            }) =>
-        {
-            return Ok(crate::SandboxProvisioningResponse::Unavailable);
+        Err(error) => {
+            let registered_core = matches!(
+                &request.message,
+                crate::ProvisioningMessage::ProvisionSandboxRequest { payload } if payload.registered_core
+            );
+            return service_exchange_error(error, registered_core);
         }
-        Err(error) => return Err(error),
     };
     if matches!(&response, crate::SandboxProvisioningResponse::Error { message }
         if message == crate::SANDBOX_GROUP_CHANGED)
@@ -284,6 +274,34 @@ fn send_service_request(
         return group_change::retry(request, deadline);
     }
     Ok(response)
+}
+
+fn service_exchange_error(
+    error: anyhow::Error,
+    registered_core: bool,
+) -> anyhow::Result<crate::SandboxProvisioningResponse> {
+    let Some(cause) = error.downcast_ref::<io::Error>() else {
+        return Err(error);
+    };
+    let code = match cause.kind() {
+        io::ErrorKind::TimedOut => crate::SetupErrorCode::RegisteredServiceTimedOut,
+        io::ErrorKind::UnexpectedEof => crate::SetupErrorCode::RegisteredServicePipeClosed,
+        _ if matches!(cause.raw_os_error(), Some(code) if code == ERROR_BROKEN_PIPE as i32
+            || code == ERROR_NO_DATA as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) =>
+        {
+            crate::SetupErrorCode::RegisteredServicePipeClosed
+        }
+        _ => return Err(error),
+    };
+    if !registered_core {
+        return Ok(crate::SandboxProvisioningResponse::Unavailable);
+    }
+    Err(error
+        .context(crate::SetupFailure::new(
+            code,
+            "sandbox provisioning transport failed",
+        ))
+        .context(REGISTERED_SERVICE_UNAVAILABLE))
 }
 
 fn exchange_request(
@@ -419,7 +437,6 @@ fn verify_server(pipe: HANDLE) -> anyhow::Result<u32> {
 }
 
 fn query_service_status() -> anyhow::Result<Services::SERVICE_STATUS_PROCESS> {
-    // 对位 codex 580b18cb74：SCM 打开段抽为 open_service 复用
     let service = open_service(Services::SERVICE_QUERY_STATUS)?;
     let mut status: Services::SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
     let mut bytes_needed = 0;
@@ -435,25 +452,23 @@ fn query_service_status() -> anyhow::Result<Services::SERVICE_STATUS_PROCESS> {
     {
         return Err(io::Error::last_os_error()).context("query sandbox provisioning service");
     }
-    // 对位 codex c542fb93ef：观察到已停止服务时记录诊断指标
     if status.dwCurrentState == Services::SERVICE_STOPPED {
         crate::service_diagnostics::record_stopped(&status, service.0);
     }
     Ok(status)
 }
 
-// 对位 codex 580b18cb74：空句柄判断沿用 nova windows-sys 0.52 的 == 0（SC_HANDLE 为 isize）
 fn open_service(access: u32) -> anyhow::Result<ServiceHandle> {
     let manager =
         unsafe { Services::OpenSCManagerW(ptr::null(), ptr::null(), Services::SC_MANAGER_CONNECT) };
-    if manager == 0 {
+    if manager.is_null() {
         return Err(io::Error::last_os_error()).context("open service control manager");
     }
     let manager = ServiceHandle(manager);
 
     let service_name = crate::to_wide(crate::windows_sandbox_service_name()?);
     let service = unsafe { Services::OpenServiceW(manager.0, service_name.as_ptr(), access) };
-    if service == 0 {
+    if service.is_null() {
         return Err(io::Error::last_os_error()).context("open sandbox provisioning service");
     }
     Ok(ServiceHandle(service))
@@ -463,7 +478,7 @@ struct ServiceHandle(SC_HANDLE);
 
 impl Drop for ServiceHandle {
     fn drop(&mut self) {
-        if self.0 != 0 {
+        if !self.0.is_null() {
             unsafe { Services::CloseServiceHandle(self.0) };
         }
     }

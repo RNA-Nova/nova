@@ -112,6 +112,81 @@ async fn create_process_context(use_remote: bool) -> Result<ProcessContext> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nova_home_symlink_opt_out_respects_host_config_and_scope() -> Result<()> {
+    use common::exec_server::exec_server_with_env;
+    use nova_exec_server::ExecutorFileSystem;
+    use nova_exec_server::RemoteFileSystem;
+    use nova_exec_server::WriteFileOptions;
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new()?;
+    let home = TempDir::new()?;
+    let target = TempDir::new()?;
+    let alias = home.path().join("visualizations");
+    let other_alias = workspace.path().join(".nova/visualizations");
+    std::fs::create_dir(workspace.path().join(".nova"))?;
+    symlink(target.path(), &alias)?;
+    symlink(target.path(), &other_alias)?;
+    std::fs::write(
+        workspace.path().join(".nova/config.toml"),
+        "allow_symlinked_nova_home = true\n",
+    )?;
+
+    for enabled in [None, Some(false), Some(true)] {
+        std::fs::write(
+            home.path().join("config.toml"),
+            enabled.map_or_else(String::new, |enabled| {
+                format!("allow_symlinked_nova_home = {enabled}\n")
+            }),
+        )?;
+        let mut server =
+            exec_server_with_env([("NOVA_EXEC_SERVER_HOME", home.path())], &[]).await?;
+        let file_system =
+            RemoteFileSystem::new(common::lazy_remote_exec_client(server.websocket_url()));
+        for root in [alias.as_path(), other_alias.as_path(), workspace.path()] {
+            let mut policy = FileSystemSandboxPolicy::read_only();
+            policy.entries.push(FileSystemSandboxEntry::new(
+                PathUri::from_host_native_path(root)?.into(),
+                FileSystemAccessMode::Write,
+            ));
+            let sandbox = FileSystemSandboxContext::from_permission_profile(
+                PermissionProfile::from_runtime_permissions(
+                    &policy,
+                    NetworkSandboxPolicy::Restricted,
+                ),
+                PathUri::from_host_native_path(workspace.path())?,
+            );
+            let result = file_system
+                .write_file(
+                    &PathUri::from_host_native_path(root.join("output"))?,
+                    b"written".to_vec(),
+                    WriteFileOptions::default(),
+                    Some(&sandbox),
+                )
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                root == workspace.path() || (enabled == Some(true) && root == alias),
+                "root={root:?}, enabled={enabled:?}: {result:?}"
+            );
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("symlinked writable roots are not supported"),
+                    "{error}"
+                );
+            }
+        }
+        server.shutdown().await?;
+    }
+    assert_eq!(std::fs::read(target.path().join("output"))?, b"written");
+    assert_eq!(std::fs::read(workspace.path().join("output"))?, b"written");
+    Ok(())
+}
+
 // 对位 codex 39f4277087 tests/exec_process.rs:182-375 同名用例：200KB 大 profile
 // padding、bash-sh 变体、bash 专属回放（extglob/eval 重定义）、set -u 保留、内建
 // 影子 exit 41、profile PATH 挟持（wc 包装器）、3×60KB 大 env 值 + 1000 小条目、
@@ -319,7 +394,7 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
 
 // 对位 codex 39f4277087 tests/exec_process.rs 同名用例（5 变体）：执行元数据的
 // thread/tool_call ID 最后应用，覆盖策略 r#set、快照缓存与 env overlay。
-// （nova 词表：ExecMetadata.thread_id 为普通 String；环境变量为
+// （ExecMetadata.thread_id 仅接受 UUID；环境变量为
 // NOVA_EXEC_SERVER_THREAD_ID / NOVA_EXEC_SERVER_TOOL_CALL_ID。）
 #[cfg(unix)]
 #[test_case(false, false, false; "local_pipe")]
@@ -381,7 +456,7 @@ async fn exec_metadata_overrides_policy_and_cached_snapshot(
             .backend
             .start(ExecParams {
                 metadata: Some(ExecMetadata {
-                    thread_id: Some(execution_thread_id.to_string()),
+                    thread_id: Some(execution_thread_id.parse().expect("valid thread UUID")),
                     tool_call_id: call_id.map(str::to_string),
                 }),
                 process_id: ProcessId::from(format!("metadata-snapshot-{attempt}")),
@@ -791,7 +866,7 @@ async fn remote_sandboxed_process_preserves_custom_arg0() -> Result<()> {
 // 对位 codex 39f4277087 tests/exec_process.rs:834-903：执行元数据注入端到端断言——
 // NOVA_EXEC_SERVER_THREAD_ID / NOVA_EXEC_SERVER_TOOL_CALL_ID 覆盖陈旧与混合大小写
 // caller env、CUSTOM_ENV_VAR 保留、stdout 三元组；含 cfg(windows) powershell 分支。
-// （nova 词表：thread_id 为普通 String，对位上游 ThreadId 新型别。）
+// （thread_id 与上游 ThreadId 一样仅接受 UUID，环境变量使用 NOVA 品牌名。）
 async fn assert_exec_process_starts_and_exits(use_remote: bool) -> Result<()> {
     let context = create_process_context(use_remote).await?;
     let thread_id = "019d25f0-6728-7ce2-908f-c3c187323e5b";
@@ -828,7 +903,7 @@ async fn assert_exec_process_starts_and_exits(use_remote: bool) -> Result<()> {
         .backend
         .start(ExecParams {
             metadata: Some(ExecMetadata {
-                thread_id: Some(thread_id.to_string()),
+                thread_id: Some(thread_id.parse().expect("valid thread UUID")),
                 tool_call_id: Some(call_id.to_string()),
             }),
             process_id: ProcessId::from("proc-1"),

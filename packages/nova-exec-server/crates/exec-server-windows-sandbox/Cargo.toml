@@ -28,6 +28,7 @@ path = "src/bin/managed_deny_probe/main.rs"
 [dependencies]
 # 对位 codex codex-http-client（codex-utils-process 内联为 src/background_command.rs）
 nova-exec-server-http-client = { path = "../exec-server-http-client" }
+nova-exec-server-utils-process = { workspace = true }
 nova-exec-server-otel = { path = "../exec-server-otel" }
 anyhow = { workspace = true }
 base64 = { workspace = true }
@@ -35,6 +36,7 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
 glob = "0.3"
+ignore = "0.4.30"
 nova-exec-server-protocol-core = { path = "../exec-server-protocol-core" }
 nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path" }
 nova-exec-server-utils-pty = { path = "../exec-server-utils-pty" }
@@ -72,7 +74,6 @@ features = [
     "Win32_System_WindowsProgramming",
     "Win32_System_IO",
     "Win32_System_Memory",
-    "Win32_System_Kernel",
     "Win32_System_Console",
     "Win32_System_RemoteDesktop",
     "Win32_Storage_FileSystem",
@@ -93,13 +94,9 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Services",
 ]
-# 钉 0.52 的真实理由（更正：此前注释称"上游 committed Cargo.lock 实解 0.52.0"
-# 系伪证——复核锚点 codex-rs/Cargo.lock，codex-windows-sandbox/http-client/
-# network-proxy/exec-server 的 windows-sys 边全部实解 0.61.2）：nova vendored
-# 依赖以 0.52 校验干净，且本 crate 的句柄代码已按 0.52 的 isize 句柄类型改写；
-# 上 0.61 需把句柄改写回 *mut c_void 指针式并重新验证——workspace 内
-# exec-server/mxc-sandbox 已在 0.61，统一归后续评估。
-version = "0.52"
+# 对位 codex 39f4277087：windows-sys 由 workspace 统一钉 0.61.2；
+# 句柄代码按 0.61 的指针类型与 OwnedHandle/BorrowedHandle 所有权语义迁移。
+workspace = true
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

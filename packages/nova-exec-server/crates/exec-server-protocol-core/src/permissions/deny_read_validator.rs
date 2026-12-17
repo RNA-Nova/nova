@@ -1,7 +1,5 @@
 //! Core's mandatory-denial validation, shared without resolving paths on the controller.
 //! Checks raw concrete grants; policy application and sandbox enforcement remain caller-owned.
-//!
-//! 对位 codex c53f342fec `protocol/src/permissions/deny_read_validator.rs`。
 
 use super::FileSystemAccessMode;
 use super::FileSystemPath;

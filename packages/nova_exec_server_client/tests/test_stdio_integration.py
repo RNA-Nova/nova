@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -46,6 +47,14 @@ def make_client(connections: int = 1) -> ExecutorClient:
     return ExecutorClient.from_stdio(program=EXECUTOR_BIN, connections=connections)
 
 
+def cwd_uri() -> str:
+    return Path(tempfile.gettempdir()).as_uri()
+
+
+def _file_uri(name: str) -> str:
+    return (Path(tempfile.gettempdir()) / name).as_uri()
+
+
 @pytest.mark.asyncio
 async def test_stdio_environment_info():
     """stdio 连接：握手 + environment/info"""
@@ -60,8 +69,8 @@ async def test_stdio_process_echo():
     """stdio 连接：进程执行与输出读取"""
     async with make_client() as client:
         handle = await client.process.start(
-            argv=["echo", "stdio-integration-test"],
-            cwd="file:///tmp",
+            argv=[sys.executable, "-u", "-c", "print('stdio-integration-test')"],
+            cwd=cwd_uri(),
         )
         # 全量套件负载下服务端 spawn+回传可能超过 2s（~20% flake 实证）——
         # 集成测试宽限放大（真机行为不变，只等更久）
@@ -75,8 +84,13 @@ async def test_stdio_process_stdin_write():
     """stdio 连接：process/write 写 stdin（覆盖 base64 序列化路径）"""
     async with make_client() as client:
         handle = await client.process.start(
-            argv=["cat"],
-            cwd="file:///tmp",
+            argv=[
+                sys.executable,
+                "-u",
+                "-c",
+                "import sys; sys.stdout.writelines(sys.stdin)",
+            ],
+            cwd=cwd_uri(),
             pipe_stdin=True,
         )
         await handle.write(b"hello-stdin\n")
@@ -85,7 +99,7 @@ async def test_stdio_process_stdin_write():
         output = await handle.read(wait_ms=20000)
         stdout = b"".join(output.chunks).decode()
         assert "hello-stdin" in stdout
-        # cat 未收到 stdin EOF 不会自行退出；terminate 异步生效，
+        # 子进程未收到 stdin EOF 不会自行退出；terminate 异步生效，
         # 响应瞬间仍 running 时 SDK 按"终止失败"报错——忽略之，
         # 会话随 disconnect 清理进程
         try:
@@ -98,7 +112,7 @@ async def test_stdio_process_stdin_write():
 async def test_stdio_write_stream_roundtrip():
     """流式写读全链路：writeBlock 逐块写盘 → readFile 校验 → readBlock 回读。"""
     async with make_client() as client:
-        test_path = "file:///tmp/nova-exec-server-client-wstream.bin"
+        test_path = _file_uri("nova-exec-server-client-wstream.bin")
         # 1.5MB 随机数据，block_size 64KB → 24 块
         test_data = os.urandom(1024 * 1024 + 512 * 1024)
 
@@ -127,7 +141,7 @@ async def test_stdio_write_stream_roundtrip():
 async def test_stdio_write_stream_zero_bytes():
     """空流：写出一个 0 字节文件"""
     async with make_client() as client:
-        test_path = "file:///tmp/nova-exec-server-client-wstream-empty.bin"
+        test_path = _file_uri("nova-exec-server-client-wstream-empty.bin")
         try:
             total = await client.fs.write_stream(test_path, [])
             assert total == 0
@@ -144,7 +158,7 @@ async def test_stdio_dual_channel_concurrent():
             big_path = Path(tmpdir) / "big.bin"
             big_data = os.urandom(8 * 1024 * 1024)
             big_path.write_bytes(big_data)
-            uri = f"file://{big_path}"
+            uri = big_path.as_uri()
 
             async def read_big():
                 total = 0
@@ -160,7 +174,7 @@ async def test_stdio_dual_channel_concurrent():
             assert results[1].shell.name
 
             # 数据面写流同样走通
-            out_uri = f"file://{tmpdir}/out.bin"
+            out_uri = (Path(tmpdir) / "out.bin").as_uri()
             total = await client.fs.write_stream(out_uri, [big_data])
             assert total == len(big_data)
             assert (Path(tmpdir) / "out.bin").read_bytes() == big_data

@@ -6,10 +6,13 @@
 //! `reqwest::ClientBuilder` or rustls client config, layer in custom CA support, and either get
 //! back a configured transport or a user-facing error that explains how to fix a misconfigured CA
 //! bundle.
+//! Concurrent native-root reads may share one in-flight load; later builds reload trust, and
+//! custom CA files are read independently for every build.
 //!
 //! The module intentionally has a narrow responsibility:
 //!
-//! - read CA material from `NOVA_EXEC_SERVER_CA_CERTIFICATE`, falling back to `SSL_CERT_FILE`
+//! - read CA material from `NOVA_EXEC_SERVER_CA_CERTIFICATE`, falling back to
+//!   `NOVA_CA_CERTIFICATE` and then `SSL_CERT_FILE`
 //! - normalize PEM variants that show up in real deployments, including OpenSSL-style
 //!   `TRUSTED CERTIFICATE` labels and bundles that also contain CRLs
 //! - return user-facing errors that explain how to fix misconfigured CA files
@@ -58,9 +61,14 @@ use thiserror::Error;
 use tracing::info;
 use tracing::warn;
 
+pub const NOVA_CA_CERT_ENV: &str = "NOVA_CA_CERTIFICATE";
+// 对位 PROTOCOL.md / 部署脚本的正典名：文档与 start-nova-exec-agent.ps1 一直
+// 使用 NOVA_EXEC_SERVER_CA_CERTIFICATE——此前实现只读 NOVA_CA_CERTIFICATE，
+// 文档变量静默无效（脚本碰巧因同时设 SSL_CERT_FILE 才工作）。现以文档名为
+// 最高优先级正典，NOVA_CA_CERTIFICATE 保留为兼容别名。
 pub const NOVA_EXEC_SERVER_CA_CERT_ENV: &str = "NOVA_EXEC_SERVER_CA_CERTIFICATE";
 pub const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
-const CA_CERT_HINT: &str = "If you set NOVA_EXEC_SERVER_CA_CERTIFICATE or SSL_CERT_FILE, ensure it points to a PEM file containing one or more CERTIFICATE blocks, or unset it to use system roots.";
+const CA_CERT_HINT: &str = "If you set NOVA_EXEC_SERVER_CA_CERTIFICATE, NOVA_CA_CERTIFICATE or SSL_CERT_FILE, ensure it points to a PEM file containing one or more CERTIFICATE blocks, or unset it to use system roots.";
 type PemSection = (SectionKind, Vec<u8>);
 
 /// Describes why a transport using shared custom CA support could not be constructed.
@@ -164,9 +172,9 @@ impl From<BuildCustomCaTransportError> for io::Error {
 /// Builds a reqwest client that honors Nova custom CA environment variables.
 ///
 /// Callers supply the baseline builder configuration they need, and this helper layers in custom
-/// CA handling before finally constructing the client. `NOVA_EXEC_SERVER_CA_CERTIFICATE` takes precedence
-/// over `SSL_CERT_FILE`, and empty values for either are treated as unset so callers do not
-/// accidentally turn `VAR=""` into a bogus path lookup.
+/// CA handling before finally constructing the client. `NOVA_EXEC_SERVER_CA_CERTIFICATE` takes
+/// precedence over `NOVA_CA_CERTIFICATE` and then `SSL_CERT_FILE`; empty values for any of them
+/// are treated as unset so callers do not accidentally turn `VAR=""` into a bogus path lookup.
 ///
 /// Callers that build a raw `reqwest::Client` directly bypass this policy entirely. That is an
 /// easy mistake to make when adding a new outbound Nova HTTP path, and the resulting bug only
@@ -185,10 +193,10 @@ pub fn build_reqwest_client_with_custom_ca(
 /// Builds a rustls client config when a Nova custom CA bundle is configured.
 ///
 /// This is the websocket-facing sibling of [`build_reqwest_client_with_custom_ca`]. When
-/// `NOVA_EXEC_SERVER_CA_CERTIFICATE` or `SSL_CERT_FILE` selects a CA bundle, the returned config starts from
-/// the platform native roots and then adds the configured custom CA certificates. When no custom
-/// CA env var is set, this returns `Ok(None)` so websocket callers can keep using their ordinary
-/// default connector path.
+/// `NOVA_EXEC_SERVER_CA_CERTIFICATE`, `NOVA_CA_CERTIFICATE` or `SSL_CERT_FILE` selects a CA
+/// bundle, the returned config starts from the platform native roots and then adds the configured
+/// custom CA certificates. When no custom CA env var is set, this returns `Ok(None)` so websocket
+/// callers can keep using their ordinary default connector path.
 ///
 /// Callers that let tungstenite build its default TLS connector directly bypass this policy
 /// entirely. That bug only shows up in environments where secure websocket traffic needs the same
@@ -243,20 +251,26 @@ fn build_rustls_client_config(
     bundle: Option<&ConfiguredCaBundle>,
 ) -> Result<Arc<ClientConfig>, BuildCustomCaTransportError> {
     ensure_rustls_crypto_provider();
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(build_rustls_root_store(bundle)?)
+            .with_no_client_auth(),
+    ))
+}
 
+#[cfg(windows)]
+pub(crate) fn build_rustls_root_store_with_custom_ca()
+-> Result<RootCertStore, BuildCustomCaTransportError> {
+    build_rustls_root_store(ProcessEnv.configured_ca_bundle().as_ref())
+}
+
+fn build_rustls_root_store(
+    bundle: Option<&ConfiguredCaBundle>,
+) -> Result<RootCertStore, BuildCustomCaTransportError> {
     // Start from the platform roots so websocket callers keep the same baseline trust behavior
     // they would get from tungstenite's default rustls connector, then layer in the Nova custom
     // CA bundle on top when configured.
-    let mut root_store = RootCertStore::empty();
-    let rustls_native_certs::CertificateResult { certs, errors, .. } =
-        rustls_native_certs::load_native_certs();
-    if !errors.is_empty() {
-        warn!(
-            native_root_error_count = errors.len(),
-            "encountered errors while loading native root certificates"
-        );
-    }
-    let _ = root_store.add_parsable_certificates(certs);
+    let mut root_store = (*crate::native_roots::load()).clone();
 
     if let Some(bundle) = bundle {
         let certificates = bundle.load_certificates()?;
@@ -279,11 +293,7 @@ fn build_rustls_client_config(
         }
     }
 
-    Ok(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    ))
+    Ok(root_store)
 }
 
 /// Builds a reqwest client using an injected environment source and reqwest builder.
@@ -392,7 +402,8 @@ trait EnvSource {
 
     /// Returns the configured CA bundle and which environment variable selected it.
     ///
-    /// `NOVA_EXEC_SERVER_CA_CERTIFICATE` wins over `SSL_CERT_FILE` because it is the Nova-specific override.
+    /// `NOVA_EXEC_SERVER_CA_CERTIFICATE`（文档正典）优先，其次 `NOVA_CA_CERTIFICATE`
+    /// （兼容别名），最后 `SSL_CERT_FILE`（通用回退）。
     /// Keeping the winning variable name with the path lets later logging explain not only which
     /// file was used but also why that file was chosen.
     fn configured_ca_bundle(&self) -> Option<ConfiguredCaBundle> {
@@ -400,6 +411,13 @@ trait EnvSource {
             .map(|path| ConfiguredCaBundle {
                 source_env: NOVA_EXEC_SERVER_CA_CERT_ENV,
                 path,
+            })
+            .or_else(|| {
+                self.non_empty_path(NOVA_CA_CERT_ENV)
+                    .map(|path| ConfiguredCaBundle {
+                        source_env: NOVA_CA_CERT_ENV,
+                        path,
+                    })
             })
             .or_else(|| {
                 self.non_empty_path(SSL_CERT_FILE_ENV)
@@ -722,6 +740,7 @@ mod tests {
 
     use super::BuildCustomCaTransportError;
     use super::EnvSource;
+    use super::NOVA_CA_CERT_ENV;
     use super::NOVA_EXEC_SERVER_CA_CERT_ENV;
     use super::SSL_CERT_FILE_ENV;
     use super::maybe_build_rustls_client_config_with_env;
@@ -756,9 +775,23 @@ mod tests {
     }
 
     #[test]
+    fn ca_path_prefers_exec_server_env() {
+        let env = map_env(&[
+            (NOVA_EXEC_SERVER_CA_CERT_ENV, "/tmp/exec-server.pem"),
+            (NOVA_CA_CERT_ENV, "/tmp/nova.pem"),
+            (SSL_CERT_FILE_ENV, "/tmp/fallback.pem"),
+        ]);
+
+        assert_eq!(
+            env.configured_ca_bundle().map(|bundle| bundle.path),
+            Some(PathBuf::from("/tmp/exec-server.pem"))
+        );
+    }
+
+    #[test]
     fn ca_path_prefers_nova_env() {
         let env = map_env(&[
-            (NOVA_EXEC_SERVER_CA_CERT_ENV, "/tmp/nova.pem"),
+            (NOVA_CA_CERT_ENV, "/tmp/nova.pem"),
             (SSL_CERT_FILE_ENV, "/tmp/fallback.pem"),
         ]);
 
@@ -782,6 +815,7 @@ mod tests {
     fn ca_path_ignores_empty_values() {
         let env = map_env(&[
             (NOVA_EXEC_SERVER_CA_CERT_ENV, ""),
+            (NOVA_CA_CERT_ENV, ""),
             (SSL_CERT_FILE_ENV, "/tmp/fallback.pem"),
         ]);
 
@@ -795,10 +829,7 @@ mod tests {
     fn rustls_config_uses_custom_ca_bundle_when_configured() {
         let temp_dir = TempDir::new().expect("tempdir");
         let cert_path = write_cert_file(&temp_dir, "ca.pem", TEST_CERT);
-        let env = map_env(&[(
-            NOVA_EXEC_SERVER_CA_CERT_ENV,
-            cert_path.to_string_lossy().as_ref(),
-        )]);
+        let env = map_env(&[(NOVA_CA_CERT_ENV, cert_path.to_string_lossy().as_ref())]);
 
         let config = maybe_build_rustls_client_config_with_env(&env)
             .expect("rustls config")
@@ -811,10 +842,7 @@ mod tests {
     fn rustls_config_reports_invalid_ca_file() {
         let temp_dir = TempDir::new().expect("tempdir");
         let cert_path = write_cert_file(&temp_dir, "empty.pem", "");
-        let env = map_env(&[(
-            NOVA_EXEC_SERVER_CA_CERT_ENV,
-            cert_path.to_string_lossy().as_ref(),
-        )]);
+        let env = map_env(&[(NOVA_CA_CERT_ENV, cert_path.to_string_lossy().as_ref())]);
 
         let error = maybe_build_rustls_client_config_with_env(&env).expect_err("invalid CA");
 
@@ -825,7 +853,6 @@ mod tests {
     }
 }
 
-// 对位 codex 39f4277087 custom_ca.rs 末尾：中间 CA 握手覆盖（custom_ca_tls_tests.rs）。
 #[cfg(test)]
 #[path = "custom_ca_tls_tests.rs"]
 mod tls_tests;

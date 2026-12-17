@@ -250,6 +250,7 @@ fn powershell_command(script: &str, path: &Path) -> anyhow::Result<SandboxExecRe
     let cwd = PathUri::from_host_native_path(std::env::current_dir()?)?;
 
     Ok(SandboxExecRequest {
+        native_program: None,
         // 对位 codex 622e9e3696：字面量补覆盖字段（默认 NoOverride）
         sandbox_override: SandboxOverride::NoOverride,
         command: vec![

@@ -18,6 +18,7 @@ use crate::ClientRouteClass;
 use crate::HttpClient;
 use crate::HttpClientBuilder;
 use crate::HttpClientFactory;
+use crate::NetworkPolicy;
 use crate::NetworkPolicyDenied;
 use crate::OutboundProxyPolicy;
 use crate::OutboundProxyRoute;
@@ -56,6 +57,7 @@ pub struct RouteAwareClientPool {
     pub(crate) client_builder: HttpClientBuilder,
     default_headers: HeaderMap,
     custom_ca_fallback: CustomCaFallback,
+    direct_proxy: bool,
     clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
     client_build: Arc<tokio::sync::Mutex<()>>,
     rustls_clients: Option<RustlsClientCache>,
@@ -110,13 +112,6 @@ impl RouteAwareRequestError {
         if self.status() == Some(StatusCode::PROXY_AUTHENTICATION_REQUIRED) {
             return Some(RouteFailureClass::ProxyAuthenticationRequired);
         }
-        if let Self::Route(RouteAwareClientPoolError::Resolve(error)) = self
-            && let Some(source) = error.get_ref()
-            && source.is::<rustls::Error>()
-        {
-            return Some(RouteFailureClass::TlsError);
-        }
-
         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(self);
         while let Some(error) = source {
             if error.downcast_ref::<rustls::Error>().is_some()
@@ -127,18 +122,12 @@ impl RouteAwareRequestError {
             if error.to_string() == "tunnel error: proxy authorization required" {
                 return Some(RouteFailureClass::ProxyAuthenticationRequired);
             }
-            // nova 增补（codex 无此分支——其 CI 基线恒为 native-tls，TLS 错误以裸
-            // native_tls::Error 链接入链）：rustls 传输路径下握手错误恒被 tokio-rustls
-            // 包进 io::Error，而 io::Error::source() 返回的是被包错误的 source() 而非
-            // 被包错误本体（std 语义），rustls::Error 又不实现 source()——纯 source()
-            // 遍历在结构上永远看不到它。SSL_CERT_FILE/NOVA_EXEC_SERVER_CA_CERTIFICATE
-            // 注入环境下 pool 客户端全部 rustls 化（245 实测链形逐环取证），须沿
-            // io::Error::get_ref() 穿透包装层。对非 io 链接行为与锚点逐字一致。
-            source = match error.downcast_ref::<io::Error>() {
-                Some(io_error) => match io_error.get_ref() {
-                    Some(inner) => Some(inner as &(dyn std::error::Error + 'static)),
-                    None => error.source(),
-                },
+            // io::Error::source skips its inner error, which may itself be the TLS error.
+            source = match error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+            {
+                Some(inner) => Some(inner),
                 None => error.source(),
             };
         }
@@ -302,10 +291,27 @@ impl RouteAwareClientPool {
             client_builder,
             default_headers,
             custom_ca_fallback: CustomCaFallback::Disabled,
+            direct_proxy: false,
             clients: Arc::new(Mutex::new(HashMap::new())),
             client_build: Arc::default(),
             rustls_clients: None,
         }
+    }
+
+    /// Builds the first transport now so fixed-destination callers still receive setup errors.
+    #[cfg(windows)]
+    pub(crate) fn with_builder_and_initial_route(
+        http_client_factory: HttpClientFactory,
+        route_class: ClientRouteClass,
+        client_builder: HttpClientBuilder,
+        route: OutboundProxyRoute,
+    ) -> Result<Self, BuildRouteAwareHttpClientError> {
+        let mut pool = Self::with_builder(http_client_factory, route_class, client_builder);
+        let client = pool
+            .client_builder_for_route()
+            .build_for_resolved_route(pool.route_class, &route)?;
+        pool.clients = Arc::new(Mutex::new(HashMap::from([(route, client)])));
+        Ok(pool)
     }
 
     /// Starts a new account-scoped operation while sharing the existing connection cache.
@@ -319,6 +325,19 @@ impl RouteAwareClientPool {
                 .for_current_account(),
         );
         pool
+    }
+
+    /// Bind an operation to the account that supplied its credentials while retaining the
+    /// caller's restrictions and the existing transport cache.
+    pub fn with_account_binding(&self, binding: &NetworkPolicy) -> Option<Self> {
+        let policy = self
+            .http_client_factory
+            .network_policy()
+            .clone()
+            .with_account_binding(binding)?;
+        let mut pool = self.clone();
+        pool.http_client_factory = pool.http_client_factory.with_network_policy(policy);
+        Some(pool)
     }
 
     /// Retries recognized TLS protocol-negotiation failures once using rustls.
@@ -352,14 +371,17 @@ impl RouteAwareClientPool {
         self
     }
 
+    /// Uses direct routing without changing destination policy or TLS configuration.
+    pub fn with_direct_proxy(mut self) -> Self {
+        self.direct_proxy = true;
+        self
+    }
+
     /// Preserves the legacy sandbox client's direct routing and custom-CA fallback.
     pub fn with_legacy_direct_proxy_and_custom_ca_fallback(mut self) -> Self {
         self.custom_ca_fallback = CustomCaFallback::LegacyDirect;
         self
     }
-
-    // 裁点（对位 codex 39f4277087）：锚点此处还有一组 with_chatgpt_cloudflare_cookies*
-    // 池构造器；ChatGPT Cloudflare cookie 亲和按 nova 纯度边界移除（见 crate README）。
 
     pub fn get<U>(&self, url: U) -> RequestBuilder
     where
@@ -405,13 +427,14 @@ impl RouteAwareClientPool {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = io::Result<OutboundProxyRoute>>,
     {
-        let route = if self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
-            OutboundProxyRoute::Direct
-        } else {
-            resolve_route(request_url.to_string())
-                .await
-                .map_err(RouteAwareClientPoolError::Resolve)?
-        };
+        let route =
+            if self.direct_proxy || self.custom_ca_fallback == CustomCaFallback::LegacyDirect {
+                OutboundProxyRoute::Direct
+            } else {
+                resolve_route(request_url.to_string())
+                    .await
+                    .map_err(RouteAwareClientPoolError::Resolve)?
+            };
         if let Some(rustls_clients) = self.rustls_clients.as_ref()
             && let Ok(url) = reqwest::Url::parse(request_url)
             && rustls_clients.requires_rustls(&url, &route)
@@ -440,11 +463,7 @@ impl RouteAwareClientPool {
                 return Ok((route, client.clone(), SelectedTlsBackend::TransportDefault));
             }
         }
-        let client_builder = if self.follows_redirects_manually() {
-            self.client_builder.clone().without_redirects()
-        } else {
-            self.client_builder.clone()
-        };
+        let client_builder = self.client_builder_for_route();
         let pool = self.clone();
         let build_route = route.clone();
         let client = tokio::task::spawn_blocking(move || {
@@ -491,7 +510,16 @@ impl RouteAwareClientPool {
             && (self.http_client_factory.outbound_proxy_policy()
                 == OutboundProxyPolicy::RespectSystemProxy
                 || self.http_client_factory.network_policy().is_managed()
+                || self.http_client_factory.protects_sensitive_headers()
                 || self.rustls_clients.is_some())
+    }
+
+    fn client_builder_for_route(&self) -> HttpClientBuilder {
+        if self.follows_redirects_manually() {
+            self.client_builder.clone().without_redirects()
+        } else {
+            self.client_builder.clone()
+        }
     }
 
     fn rustls_client_for_route(

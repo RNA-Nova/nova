@@ -1,7 +1,4 @@
 //! Classifies typed executor failures without treating error text as a retry signal.
-//!
-//! 对位 codex 39f4277087 `exec-server/src/client_error.rs`；Registry 错误族
-//! 随 Noise Relay 恢复，传输与鉴权失败按各自类型分类。
 
 use std::io::ErrorKind;
 
@@ -10,35 +7,28 @@ use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
 use crate::ExecServerError;
+use crate::client::is_retryable_registry_error;
 use crate::rpc::SESSION_ALREADY_ATTACHED_ERROR_CODE;
-use nova_exec_server_http_client::NetworkPolicyDenied;
-use nova_exec_server_http_client::RouteAwareRequestError;
 
 impl ExecServerError {
-    pub(crate) fn application_network_policy_denial(&self) -> Option<NetworkPolicyDenied> {
-        match self {
-            Self::ConnectionAttempt(source) => source.application_network_policy_denial(),
-            Self::EnvironmentRegistryRequest(RouteAwareRequestError::Policy(denial)) => {
-                Some(*denial)
-            }
-            _ => None,
-        }
-    }
-
     /// Identifies transient failures that read-only preparation can retry.
     ///
     /// Includes transient handshake responses and connection EOFs, including wrapped
     /// failures. Authentication, TLS, and malformed protocol errors are excluded.
-    /// （对位 codex 同名 `pub` 方法：crate 外调用方也用它分类只读准备阶段错误。）
+    /// This is public because callers in `codex-core` also classify capability discovery.
     pub fn is_retryable_preparation_error(&self) -> bool {
         let mut error = self;
         while let Self::ConnectionAttempt(source) = error {
             error = source;
         }
+        if is_retryable_registry_error(error) {
+            return true;
+        }
         match error {
             Self::Closed
             | Self::Disconnected(_)
             | Self::WebSocketConnectTimeout { .. }
+            | Self::RpcTimedOut { .. }
             | Self::InitializeTimedOut { .. } => true,
             Self::WebSocketConnect { source, .. } => match source {
                 WebSocketError::ConnectionClosed

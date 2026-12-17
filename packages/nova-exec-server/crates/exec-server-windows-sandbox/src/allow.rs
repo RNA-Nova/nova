@@ -317,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn denies_nova_metadata_and_aws_inside_writable_root() {
+    fn denies_nova_agents_and_aws_inside_writable_root() {
         let tmp = TempDir::new().expect("tempdir");
         let command_cwd = tmp.path().join("workspace");
         let nova_dir = command_cwd.join(".nova");

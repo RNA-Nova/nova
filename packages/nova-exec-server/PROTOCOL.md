@@ -7,6 +7,10 @@
 - 传输：JSON-RPC 2.0 over WebSocket 回环（`ws://`）或 stdio 管道
   （`--listen stdio`，CLI/桌面/SSH 隧道场景；`wss://` 不支持——服务端
   只做回环承载，TLS 归上层隧道/中继层）
+- **帧形状说明**：JSON-RPC 2.0 风格方言——线上**省略 `jsonrpc` 字段**
+  （请求 `{id, method, params?, trace?}`、响应 `{id, result?|error}`、
+  通知 `{method, params?}`；实现见 `crates/exec-server-protocol/src/rpc.rs`）。
+  客户端照此帧收发即可，不要强制要求 `"jsonrpc":"2.0"` 成员存在。
 - 版本协商：`initialize` 响应携带 `protocolVersion`（`"major.minor"`）；
   **major 不等即不兼容**（客户端应拒绝连接），minor 只增不减（新能力新字段）
 - 服务端版本常量：`crates/exec-server-protocol/src/lib.rs::PROTOCOL_VERSION`
@@ -55,7 +59,7 @@ client → initialized（notification）
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `environment/info` | — | `EnvironmentInfo` | shell/cwd/`userHomeDir`（`~` 展开目标，v1.2）/`platformOs`（`std::env::consts::OS` 值，v1.2）/临时目录（`temporaryDirectories` + `tempDir`，v1.2）/`executorVersion`（v1.7，执行端发布版本，旧执行端缺省 `"0.0.0"`）/`providerId`（v1.7，可选，不透明构建身份；标准盖戳构建由 commit + target 派生，未盖戳开发构建省略）/`prependPathDirs`（v1.7，执行端安装包 PATH 前置目录，由 InstallContext 识别 `nova-path`；开发构建为空即省略）/能力位（`networkProxyLaunch`（v1.3 起恒 true——托管网络代理已落地）、`environmentConfigRead`（v1.4 起恒 true——端点已恢复为 nova 语义）、`sandboxedFileStreaming`（v1.6 起恒 true——fs 流式通道可按请求装配沙箱执行，约束位补回）、`fileWriteStreaming`（v1.9 起恒 true——fs/open 的 replace 模式与 fs/writeBlock 已落地；v1.7-1.8 恒 false）、`httpHeaderEnvVars`（v1.5 起恒 true——valueEnvVar 机制已实现的补宣告）、`shellSnapshotV2`（unix 为 true，非 unix 恒 false）、`windowsMxc`（v1.8——windows 端按 MXC 沙箱可用性如实上报，非 windows 恒 false；客户端按位门控后再下发 `windowsSandboxLevel="mxc"`）、`linuxRootWritePreservesDevices`（v1.10——Linux 沙箱在 `/` 可写时保留标准设备；Linux 恒 true，其余平台恒 false）、`linuxApprovedRootWritePreservesRestrictions`（v1.10——approved 根写保留设备与被拒根元数据符号链接目标；Linux 恒 true，其余平台恒 false；两位均 opt-in，false 时线上省略））。v1.2 起 initialize 响应捎带同形状数据，客户端通常无需再调本方法（仅旧服务端回退用） |
+| `environment/info` | — | `EnvironmentInfo` | shell/cwd/`userHomeDir`（`~` 展开目标，v1.2）/`platformOs`（`std::env::consts::OS` 值，v1.2）/临时目录（`temporaryDirectories` + `tempDir`，v1.2）/`executorVersion`（v1.7，执行端发布版本，旧执行端缺省 `"0.0.0"`）/`providerId`（v1.7，可选，不透明构建身份；标准盖戳构建由 commit + target 派生，未盖戳开发构建省略）/`prependPathDirs`（v1.7，执行端安装包 PATH 前置目录，由 InstallContext 识别 `nova-path`；开发构建为空即省略）/能力位（`networkProxyLaunch`（v1.3 起恒 true——托管网络代理已落地）、`environmentConfigRead`（v1.4 起恒 true——端点已恢复为 nova 语义）、`sandboxedFileStreaming`（v1.6 起恒 true——fs 流式通道可按请求装配沙箱执行，约束位补回）、`fileWriteStreaming`（v1.9 起恒 true——fs/open 的 replace 模式与 fs/writeBlock 已落地；v1.7-1.8 恒 false）、`httpHeaderEnvVars`（v1.5 起恒 true——valueEnvVar 机制已实现的补宣告）、`shellSnapshotV2`（unix 为 true，非 unix 恒 false）、`windowsMxc`（v1.8——windows 端按 MXC 沙箱可用性如实上报，非 windows 恒 false；客户端按位门控后再下发 `windowsSandboxLevel="mxc"`）、`linuxRootWritePreservesDevices`（v1.10——Linux 沙箱在 `/` 可写时保留标准设备；Linux 恒 true，其余平台恒 false）、`linuxApprovedRootWritePreservesRestrictions`（v1.10——approved 根写保留设备与被拒根元数据符号链接目标；Linux 恒 true，其余平台恒 false；两位均 opt-in，false 时线上省略）、`fsMetadataBatch`（fs/getMetadataBatch 已落地）、`fsWatchMissing`（fs/watchMissing 已落地）、`networkProxyReviewDomains`（网络代理支持 reviewDomains 复核名单）、`networkProxyTransparentTcp`（Linux 托管沙箱透明 TCP 已落地））。v1.2 起 initialize 响应捎带同形状数据，客户端通常无需再调本方法（仅旧服务端回退用） |
 | `environment/status` | — | `EnvironmentStatus` | 环境状态 |
 | `environmentConfig/read` | `EnvironmentConfigReadParams` | `EnvironmentConfigReadResponse` | 代读 executor 本机配置层栈（v1.4 起，能力位 `environmentConfigRead` 门控，见下节） |
 
@@ -101,7 +105,7 @@ mode = "full"               # off | full（缺省 full）；allow_domains 预留
 
 | 方法 | 说明 |
 |---|---|
-| `process/start` | 启动进程。参数：`processId`（客户端选定的连接内句柄）、`metadata?`（v1.7，`{threadId?, toolCallId?}`——遥测归因预留，服务端存而不取，不参与鉴权/调度）、`argv`、`cwd`（PathUri）、`env`、`envPolicy?`、`shellSnapshot?`（ShellSnapshotRequest，`{scopeId, shell}`）、`tty`、`pipeStdin?`、`arg0?`、`sandbox?`（FileSystemSandboxContext）、`enforceManagedNetwork?`、`managedNetwork?`（v1.7 补 `allowUnixSockets`/`dangerouslyAllowAllUnixSockets`——缺省受限：独立 unix socket 默认拒绝，仅 allow-all 时 Linux 沙箱放行 AF_UNIX）、`networkProxy?`（RemoteNetworkProxyLaunchConfig，v1.3 起真实生效，见「托管网络」） |
+| `process/start` | 启动进程。参数：`processId`（客户端选定的连接内句柄）、`metadata?`（v1.7，`{threadId?, toolCallId?}`——`threadId` 仅接受 UUID；遥测归因预留，不参与鉴权/调度）、`argv`、`cwd`（PathUri）、`env`、`envPolicy?`、`shellSnapshot?`（ShellSnapshotRequest，`{scopeId, shell}`）、`tty`、`pipeStdin?`、`arg0?`、`sandbox?`（FileSystemSandboxContext）、`enforceManagedNetwork?`、`managedNetwork?`（v1.7 补 `allowUnixSockets`/`dangerouslyAllowAllUnixSockets`——缺省受限：独立 unix socket 默认拒绝，仅 allow-all 时 Linux 沙箱放行 AF_UNIX）、`networkProxy?`（RemoteNetworkProxyLaunchConfig，v1.3 起真实生效，见「托管网络」） |
 | `process/read` | 读输出（`waitMs` 轮询等待；响应含 `sandboxDenied: bool`——执行端把失败归类为沙箱拒绝的标记） |
 | `process/write` | 写 stdin |
 | `process/signal` | 发信号 |
@@ -176,12 +180,18 @@ sandbox`（同 scopeId 不同 shell 不命中——key 含 shell）。`scopeId` 
 | `fs/remove` | 删除 |
 | `fs/copy` | 复制 |
 | `fs/getMetadata` | 元数据 |
+| `fs/getMetadataBatch` | 批量元数据（`paths` + `followSymlinks?` + `sandbox?`；`results` 逐项保序，单项错误就地保留不拖垮整批。沙箱线上形状与其他 fs 方法一致：策略目录只经 `policyContext` 承载，省略时 executor 入口回退自身 cwd；能力位 `fsMetadataBatch` 门控） |
+| `fs/watchMissing` | 观测"目标当前不存在"的一次性 watch（每连接一个，新 id 顶掉旧 id；返回 `watchId` + 初始缺失状态。目标出现后经通知 `fs/missingChanged` 失效；传输自然断连立即使等待者结束。非沙箱观测，能力位 `fsWatchMissing` 门控） |
 | `fs/canonicalize` | 路径规范化 |
 | `fs/walk` | 目录遍历（`WalkOptions`） |
 
 大文件流式读写统一采用 codex 拉式模型：客户端为每次打开生成唯一句柄 ID，
 按显式 offset 循环调用 `fs/readBlock` / `fs/writeBlock`，在 EOF、错误、放弃或
 主动结束时调用 `fs/close`。服务端不运行后台读写任务，消费节奏即背压。
+
+服务端通知 `fs/missingChanged`：参数 `{ watchId, missing }`——`fs/watchMissing`
+登记的目标出现（`missing=false`）时推送一次并使该 watch 失效；`watchId`
+与登记返回值对应，过期/被顶掉的 id 可忽略。
 
 所有路径用 **PathUri**（`file:///` URI），由服务端按本机路径规则解释；
 `sandbox` 字段（FileSystemSandboxContext）限定可访问根。
@@ -264,10 +274,11 @@ PTY 复用进程族方法：`process/start` 传 `tty: true`，输出经
 - `NOVA_EXEC_SERVER_NETWORK_PROXY_ACTIVE` — 打进沙箱进程环境：标记"活在托管
   网络代理里"（executor 自设，勿手设）
 - `NOVA_EXEC_SERVER_PROXY_ATTRIBUTION_TOKEN` — 代理归因 token（审计归属；executor 自设）
-- `NOVA_EXEC_SERVER_NETWORK_ALLOW_LOCAL_BINDING` — 网络沙箱内允许绑本地端口
-  （内部 wire 标记）
-- `NOVA_EXEC_SERVER_WINDOWS_SANDBOX_PROXY_PORTS` — Windows 沙箱回环代理端口清单
-  （内部 wire 标记）
+- `NOVA_NETWORK_ALLOW_LOCAL_BINDING` — 网络沙箱内允许绑本地端口
+  （内部 wire 标记；对位 codex `CODEX_NETWORK_ALLOW_LOCAL_BINDING`，
+  network-proxy 写入/剥离与 windows-sandbox setup 读取共用此正典键）
+- `NOVA_WINDOWS_SANDBOX_PROXY_PORTS` — Windows 沙箱回环代理端口清单
+  （内部 wire 标记；对位 codex 同名键）
 - `NOVA_EXEC_SERVER_THREAD_ID` / `NOVA_EXEC_SERVER_TOOL_CALL_ID` — 子进程环境的
   线程/工具调用关联标签（executor 按 `process/start` 的 metadata 注入；快照
   捕获/回放一律剔除）。**线上形状变化**：沿用 codex 时期的旧名
@@ -276,6 +287,20 @@ PTY 复用进程族方法：`process/start` 传 `tty: true`，输出经
   改名。
 - 构建期：`NOVA_EXEC_SERVER_BWRAP_SHA256`（bundled bwrap 的 pin 校验——当前无
   生产者，休眠链路）
+
+部署入口补充（CLI / Relay / Rust 环境管理器分表，避免被理解为全量契约）：
+
+- CLI（`nova-exec-server`）：`NOVA_EXEC_SERVER_REGISTRY_TOKEN`（Registry 节点
+  token，与 `--registry-token` 同义）、
+  `NOVA_EXEC_SERVER_PROXY_PRIVATE_IPS_VIA_UPSTREAM`（允许私网目的经上游代理）
+- Relay 客户端（`nova-exec-relay-client` / `ExecutorClient.from_relay`）：
+  `NOVA_EXEC_SERVER_HARNESS_TOKEN`（harness 授权 token，经子进程环境传递、
+  不进 argv）
+- Rust 环境管理器（EnvironmentManager）：`NOVA_EXEC_SERVER_URL`（远程执行端
+  地址）、`NOVA_EXEC_SERVER_NOISE_AUTH_TOKEN`（Noise 握手授权）、
+  `NOVA_EXEC_SERVER_NOISE_*` 族（Noise 身份/公钥注入，见 environment.rs）
+- dev-ssh 数据面：`NOVA_DEV_SSH_NODE_TOKEN` / `NOVA_DEV_SSH_CLIENT_TOKEN`
+  （dev-ssh 节点/客户端分权 token，见 RELAY_PROTOCOL.md）
 
 ## 版本变迁
 

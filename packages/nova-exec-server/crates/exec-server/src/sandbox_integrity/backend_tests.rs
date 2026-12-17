@@ -1,7 +1,8 @@
 //! Exercise backend policy preparation and dependency discovery.
-//! （对位 codex 3342ee8c07 `sandbox_integrity/backend_tests.rs`）
 
 use super::backend;
+#[cfg(target_os = "linux")]
+use super::dependencies::IntegrityCommand;
 use nova_exec_server_protocol_core::config_types::WindowsSandboxLevel;
 use nova_exec_server_protocol_core::models::PermissionProfile;
 use nova_exec_server_protocol_core::permissions::FileSystemAccessMode;
@@ -14,6 +15,8 @@ use nova_exec_server_protocol_core::permissions::NetworkSandboxPolicy;
 use nova_exec_server_protocol_core::sandbox::SandboxOverride;
 use nova_exec_server_sandboxing::FileContentsChecker;
 use nova_exec_server_sandboxing::SandboxExecRequest;
+#[cfg(target_os = "linux")]
+use nova_exec_server_sandboxing::SandboxIntegrityRequest;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 use nova_exec_server_utils_path_uri::PathUri;
 use pretty_assertions::assert_eq;
@@ -52,6 +55,7 @@ pub(super) fn sandbox_request(
     policy: &FileSystemSandboxPolicy,
 ) -> SandboxExecRequest {
     SandboxExecRequest {
+        native_program: None,
         sandbox_override: SandboxOverride::NoOverride,
         command: vec![cwd.join("not-executed").to_string_lossy().into_owned()],
         cwd: PathUri::from_abs_path(cwd),
@@ -68,9 +72,6 @@ pub(super) fn sandbox_request(
         arg0: None,
     }
 }
-
-// 对位 codex d9960e12bb：bubblewrap 后端测试。与上游的差异仅为改名纪律——
-// 资源目录 codex-resources → nova-resources、假可执行文件 codex → nova。
 #[cfg(target_os = "linux")]
 #[test]
 fn dependency_inventory_uses_launcher_location_and_command_path() -> io::Result<()> {
@@ -86,31 +87,24 @@ fn dependency_inventory_uses_launcher_location_and_command_path() -> io::Result<
     fs::create_dir(tools.join("nova-resources"))?;
     for path in [
         tools.join("bwrap"),
-        tools.join("rg"),
-        cwd.join("rg"),
-        tools.join("nova"),
+        tools.join("nova-exec-server"),
         bundled.clone(),
     ] {
         fs::write(&path, "fixture")?;
         fs::set_permissions(&path, fs::Permissions::from_mode(/*mode*/ 0o755))?;
     }
     let launcher = cwd.join("sandbox-helper");
-    std::os::unix::fs::symlink(tools.join("nova"), &launcher)?;
+    std::os::unix::fs::symlink(tools.join("nova-exec-server"), &launcher)?;
     let policy = FileSystemSandboxPolicy::restricted(vec![deny_glob("*.key")]);
     let mut request = sandbox_request(&cwd, &policy);
     request.command[0] = launcher.to_string_lossy().into_owned();
-    for (path, scanner) in [
-        ("../tools", tools.join("rg")),
-        (":../tools", tools.join("rg")),
-    ] {
+    let mut request = IntegrityCommand::from(SandboxIntegrityRequest::from(&request));
+    for path in ["../tools", ":../tools"] {
         request.env.insert("PATH".to_owned(), path.to_owned());
         let dependencies = backend::critical_dependencies(&request, &policy, &cwd)?
             .into_iter()
             .filter(|(name, _)| {
-                matches!(
-                    *name,
-                    "bundled_bwrap_candidate" | "system_bwrap_candidate" | "glob_scanner"
-                )
+                matches!(*name, "bundled_bwrap_candidate" | "system_bwrap_candidate")
             })
             .map(|(name, path)| path.and_then(fs::canonicalize).map(|path| (name, path)))
             .collect::<io::Result<Vec<_>>>()?;
@@ -122,15 +116,12 @@ fn dependency_inventory_uses_launcher_location_and_command_path() -> io::Result<
                     "system_bwrap_candidate",
                     tools.join("bwrap").into_path_buf()
                 ),
-                ("glob_scanner", scanner.into_path_buf()),
             ]
         );
     }
     Ok(())
 }
 
-// 对位 codex d9960e12bb：:tmpdir 按命令 env 处理（空值删除条目、相对值按命令
-// cwd 绝对化、~ 前缀经 HOME 展开），deny glob 的 ~ 前缀同样按命令 HOME 快照。
 #[cfg(target_os = "linux")]
 #[test]
 fn policy_preparation_uses_command_tmpdir_and_home() -> io::Result<()> {
@@ -155,6 +146,7 @@ fn policy_preparation_uses_command_tmpdir_and_home() -> io::Result<()> {
     request
         .env
         .insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    let mut request = IntegrityCommand::from(SandboxIntegrityRequest::from(&request));
     for (tmpdir, expected) in [
         ("", None),
         ("scratch", Some(cwd.join("scratch"))),

@@ -7,7 +7,6 @@ use crate::ensure_allow_mask_aces_with_inheritance;
 use crate::path_mask_allows;
 use pretty_assertions::assert_eq;
 use std::fs;
-// 对位 codex dd12f892f1：测试持有文件读句柄需要 share_mode 扩展
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::HLOCAL;
@@ -22,7 +21,6 @@ use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_EXECUTE;
 use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
-// 对位 codex dd12f892f1
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
@@ -35,7 +33,7 @@ fn runtime_repair_preserves_other_trustees_inherited_file_denial() {
         let mut member = 0;
         assert_ne!(
             unsafe {
-                CheckTokenMembership(/*tokenhandle*/ 0, granted_sid.as_ptr(), &mut member)
+                CheckTokenMembership(std::ptr::null_mut(), granted_sid.as_ptr(), &mut member)
             },
             0,
         );
@@ -170,8 +168,6 @@ fn repairs_children_when_runtime_root_already_has_read_execute_access() {
             .expect("deny runtime writes")
     );
 
-    // 对位 codex dd12f892f1：修复与复验全程持有 node.exe 的只读句柄，
-    // 回归覆盖活跃运行时文件的共享冲突
     // Keep data-write and delete opens blocked throughout repair and revalidation.
     let _reader = fs::OpenOptions::new()
         .read(true)
@@ -236,8 +232,8 @@ fn runtime_paths_include_desktop_parent_and_primary_runtime_roots() {
     assert_eq!(
         runtime_paths(Some(local_app_data), Some(user_profile)),
         vec![
-            PathBuf::from(r"C:\Users\user\AppData\Local\Nova\ExecServer"),
-            PathBuf::from(r"C:\Users\user\.cache\nova-exec-server-runtimes"),
+            PathBuf::from(r"C:\Users\user\AppData\Local\OpenAI\Nova"),
+            PathBuf::from(r"C:\Users\user\.cache\nova-runtimes"),
         ]
     );
 }
@@ -248,8 +244,6 @@ fn primary_runtime_path_does_not_depend_on_local_app_data() {
 
     assert_eq!(
         runtime_paths(/*local_app_data*/ None, Some(user_profile)),
-        vec![PathBuf::from(
-            r"C:\Users\user\.cache\nova-exec-server-runtimes"
-        )]
+        vec![PathBuf::from(r"C:\Users\user\.cache\nova-runtimes")]
     );
 }

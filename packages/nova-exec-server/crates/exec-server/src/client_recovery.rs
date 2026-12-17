@@ -9,6 +9,8 @@ use nova_exec_server_network_proxy::NetworkDecision;
 use nova_exec_server_network_proxy::NetworkPolicyDecision;
 use nova_exec_server_network_proxy::NetworkPolicyRequest;
 use nova_exec_server_network_proxy::NetworkProtocol;
+use nova_exec_server_network_proxy::NetworkRequestCancellation;
+use nova_exec_server_network_proxy::NetworkRequestCancellationReason;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -16,6 +18,7 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use tracing::debug;
 
 use super::ConnectionStatus;
@@ -29,6 +32,7 @@ use super::disconnected_message;
 use super::fail_all_in_flight_work;
 use super::handle_server_notification;
 use super::is_transport_closed_error;
+use crate::client_transport::ExecServerReconnectStrategy;
 use crate::process::ExecProcessEvent;
 use crate::protocol::EXEC_READ_METHOD;
 use crate::protocol::EXEC_TERMINATE_METHOD;
@@ -54,12 +58,14 @@ use crate::rpc::method_not_found;
 #[cfg(test)]
 const SESSION_RECOVERY_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(not(test))]
-// Leave margin inside the server's 30-second retention windows because the
-// client and server start their disconnect clocks independently.
-const SESSION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(25);
+const SESSION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(50);
+#[cfg(test)]
+const SESSION_REPLAY_RESERVE: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const SESSION_REPLAY_RESERVE: Duration = Duration::from_secs(5);
 const SESSION_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const REGISTRY_RECOVERY_INITIAL_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const REGISTRY_RECOVERY_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const REGISTRY_RECOVERY_INITIAL_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const REGISTRY_RECOVERY_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const NETWORK_POLICY_DENIAL_REASON: &str = "not_allowed";
 
 struct ClientRequestOutcome {
@@ -249,8 +255,8 @@ impl Inner {
     pub(super) async fn rpc_client(self: &Arc<Self>) -> Result<Arc<RpcClient>, ExecServerError> {
         let mut connection_changed = self.connection_changed.subscribe();
         loop {
-            if let Some(message) = self.failure_message() {
-                return Err(ExecServerError::Disconnected(message));
+            if let Some(message) = self.connection_failure() {
+                return Err(message.into());
             }
 
             let rpc_client = {
@@ -306,10 +312,10 @@ impl Inner {
     }
 
     pub(super) fn is_failed(&self) -> bool {
-        self.failure_message().is_some()
+        self.connection_failure().is_some()
     }
 
-    pub(super) fn failure_message(&self) -> Option<String> {
+    pub(super) fn connection_failure(&self) -> Option<super::ConnectionFailure> {
         let connection = self
             .connection
             .lock()
@@ -332,7 +338,7 @@ impl Inner {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &connection.status {
                 ConnectionStatus::Connected(current)
-                    if Arc::ptr_eq(current, &failed_rpc_client) =>
+                    if Arc::ptr_eq(current, &failed_rpc_client) && !self.retired.is_cancelled() =>
                 {
                     connection.set_status(ConnectionStatus::Recovering);
                     true
@@ -346,34 +352,50 @@ impl Inner {
             return;
         }
 
+        let started_at = Instant::now();
         self.notify_connection_changed();
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            // 对位 codex 39f4277087：client 已退役（retired 取消）时立即放弃恢复任务。
             tokio::select! {
                 biased;
                 _ = inner.retired.cancelled() => {},
-                _ = inner.recover(disconnect_message) => {},
+                _ = inner.recover(disconnect_message, started_at) => {},
             }
         });
     }
 
-    async fn recover(self: &Arc<Self>, disconnect_message: String) {
-        let deadline = Instant::now() + SESSION_RECOVERY_TIMEOUT;
+    async fn recover(self: &Arc<Self>, disconnect_message: String, started_at: Instant) {
+        let deadline = started_at + SESSION_RECOVERY_TIMEOUT;
+        let attach_deadline = deadline - SESSION_REPLAY_RESERVE;
+        let attach_timeout = attach_deadline - started_at;
+        let record_deadline = |stage: &str, deadline_owner: &str| {
+            tracing::event!(
+                name: "nova.exec_server.session_recovery_timeout",
+                target: "nova_exec_server_otel.trace_safe",
+                tracing::Level::INFO,
+                event.name = "nova.exec_server.session_recovery_timeout",
+                stage,
+                deadline_owner,
+                elapsed_ms = started_at.elapsed().as_millis() as u64,
+            );
+        };
         self.fail_all_http_body_streams(disconnect_message.clone())
             .await;
-        if timeout_at(deadline, self.wait_for_process_starts())
+        if timeout_at(attach_deadline, self.wait_for_process_starts())
             .await
             .is_err()
         {
+            record_deadline("process_start_drain", "attach_deadline");
             let message = format!(
-                "{disconnect_message}; failed to resume exec-server session: recovery timed out after {SESSION_RECOVERY_TIMEOUT:?}"
+                "{disconnect_message}; failed to resume exec-server session: recovery timed out after {attach_timeout:?}"
             );
-            self.fail(message).await;
+            self.fail(super::ConnectionFailure::Disconnected(message))
+                .await;
             return;
         }
         if self.reconnect_strategy.is_none() {
-            self.fail(disconnect_message).await;
+            self.fail(super::ConnectionFailure::Disconnected(disconnect_message))
+                .await;
             return;
         }
 
@@ -381,35 +403,88 @@ impl Inner {
             let message = format!(
                 "{disconnect_message}; failed to resume exec-server session: missing session id"
             );
-            self.fail(message).await;
+            self.fail(super::ConnectionFailure::Disconnected(message))
+                .await;
             return;
         };
+        let uses_registry_backoff = matches!(
+            self.reconnect_strategy.as_ref(),
+            Some(ExecServerReconnectStrategy::NoiseRendezvous { .. })
+        );
+        let mut registry_retry_attempt = 0;
         let last_error = loop {
-            match timeout_at(deadline, self.resume_once(&session_id)).await {
-                Ok(Ok(candidate)) => {
-                    if !candidate.is_disconnected() && self.install_recovered_client(candidate) {
-                        return;
+            let mut stage = "transport";
+            let result = match timeout_at(
+                attach_deadline,
+                self.resume_once(&session_id, &mut stage),
+            )
+            .await
+            {
+                Ok(Ok((rpc_client, _attempt, executor_registration_id))) => {
+                    stage = "process_replay";
+                    match timeout_at(deadline, self.recover_processes(&rpc_client)).await {
+                        Ok(Ok(())) => {
+                            if self.install_recovered_client(rpc_client, executor_registration_id) {
+                                return;
+                            }
+                            Ok(())
+                        }
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => {
+                            record_deadline(stage, "recovery_deadline");
+                            break format!("recovery timed out after {SESSION_RECOVERY_TIMEOUT:?}");
+                        }
                     }
                 }
-                Ok(Err(error)) if !is_retryable_recovery_error(&error) => {
-                    break error.to_string();
-                }
-                Ok(Err(_)) => {}
+                Ok(Err(error)) => Err(error),
                 Err(_) => {
-                    break format!("recovery timed out after {SESSION_RECOVERY_TIMEOUT:?}");
+                    record_deadline(stage, "attach_deadline");
+                    break format!("recovery timed out after {attach_timeout:?}");
+                }
+            };
+            if let Err(error) = result {
+                match &error {
+                    ExecServerError::EnvironmentRegistryRequest(error) if error.is_timeout() => {
+                        record_deadline(stage, "registry_connect");
+                    }
+                    ExecServerError::WebSocketConnectTimeout { .. }
+                    | ExecServerError::InitializeTimedOut { .. } => record_deadline(stage, stage),
+                    _ => {}
+                }
+                if let Some(denial) = error.application_network_policy_denial() {
+                    self.fail(super::ConnectionFailure::Policy(denial)).await;
+                    return;
+                }
+                if !is_retryable_recovery_error(&error) {
+                    if let ExecServerError::EnvironmentRegistryAuth(message) = error {
+                        self.fail(super::ConnectionFailure::RegistryAuth(message))
+                            .await;
+                        return;
+                    }
+                    break error.to_string();
                 }
             }
 
+            let retry_delay = if uses_registry_backoff {
+                let delay = registry_recovery_retry_delay(&session_id, registry_retry_attempt);
+                registry_retry_attempt = registry_retry_attempt.saturating_add(1);
+                delay
+            } else {
+                SESSION_RECOVERY_RETRY_INTERVAL
+            };
+
             let now = Instant::now();
-            if now >= deadline {
-                break format!("recovery timed out after {SESSION_RECOVERY_TIMEOUT:?}");
+            sleep(retry_delay.min(attach_deadline.saturating_duration_since(now))).await;
+            if Instant::now() >= attach_deadline {
+                record_deadline("backoff", "attach_deadline");
+                break format!("recovery timed out after {attach_timeout:?}");
             }
-            sleep(SESSION_RECOVERY_RETRY_INTERVAL.min(deadline - now)).await;
         };
 
         let message =
             format!("{disconnect_message}; failed to resume exec-server session: {last_error}");
-        self.fail(message).await;
+        self.fail(super::ConnectionFailure::Disconnected(message))
+            .await;
     }
 
     async fn wait_for_process_starts(&self) {
@@ -428,19 +503,23 @@ impl Inner {
         }
     }
 
-    fn install_recovered_client(&self, rpc_client: Arc<RpcClient>) -> bool {
+    fn install_recovered_client(
+        &self,
+        rpc_client: Arc<RpcClient>,
+        executor_registration_id: Option<String>,
+    ) -> bool {
         let installed = {
             let mut connection = self
                 .connection
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // 对位 codex 39f4277087：已退役的 client 不再安装恢复出的连接。
             if self.retired.is_cancelled()
                 || !matches!(connection.status, ConnectionStatus::Recovering)
                 || rpc_client.is_disconnected()
             {
                 false
             } else {
+                connection.executor_registration_id = executor_registration_id;
                 connection.set_status(ConnectionStatus::Connected(rpc_client));
                 true
             }
@@ -458,13 +537,24 @@ impl Inner {
     async fn resume_once(
         self: &Arc<Self>,
         session_id: &str,
-    ) -> Result<Arc<RpcClient>, ExecServerError> {
+        stage: &mut &'static str,
+    ) -> Result<
+        (
+            Arc<RpcClient>,
+            Option<tokio::sync::OwnedSemaphorePermit>,
+            Option<String>,
+        ),
+        ExecServerError,
+    > {
         let reconnect_strategy = self
             .reconnect_strategy
             .as_ref()
             .ok_or_else(|| ExecServerError::Protocol("missing reconnect strategy".to_string()))?;
-        let attempt = reconnect_strategy.resume(session_id).await?;
-        let (connection, options, _attempt_permit) = attempt.into_parts();
+        let attempt = reconnect_strategy.resume(session_id, stage).await?;
+        let (connection, options, attempt_permit, noise_context) = attempt.into_parts();
+        let executor_registration_id = noise_context
+            .as_ref()
+            .map(|context| context.executor_registration_id.clone());
         let (rpc_client, events_rx) = RpcClient::new(connection);
         let rpc_client = Arc::new(rpc_client);
         let client = ExecServerClient {
@@ -476,10 +566,12 @@ impl Inner {
         // burst cannot fill the bounded event channel and block the initialize
         // response behind it.
         client.spawn_rpc_reader(&rpc_client, events_rx);
-        client.initialize_rpc(&rpc_client, options).await?;
+        *stage = "initialize";
+        client
+            .initialize_rpc(&rpc_client, options, noise_context)
+            .await?;
 
-        self.recover_processes(&rpc_client).await?;
-        Ok(rpc_client)
+        Ok((rpc_client, attempt_permit, executor_registration_id))
     }
 
     async fn recover_processes(
@@ -512,6 +604,10 @@ impl Inner {
                 Ok(true) => self.remove_session_if(process_id, session),
                 Ok(false) => {}
                 Err(error) => {
+                    session
+                        .network_policy
+                        .cancellation
+                        .record(NetworkRequestCancellationReason::ProcessCancelled);
                     let terminated: Result<TerminateResponse, ExecServerError> = rpc_client
                         .call_for_cleanup(
                             EXEC_TERMINATE_METHOD,
@@ -534,7 +630,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn fail(self: &Arc<Self>, message: String) {
+    async fn fail(self: &Arc<Self>, message: super::ConnectionFailure) {
         let (message, newly_failed) = {
             let mut connection = self
                 .connection
@@ -550,7 +646,7 @@ impl Inner {
         };
         if newly_failed {
             self.notify_connection_changed();
-            fail_all_in_flight_work(self, message.clone()).await;
+            fail_all_in_flight_work(self, message.to_string()).await;
         }
     }
 }
@@ -674,6 +770,10 @@ impl ExecServerClient {
                         let process_cancelled = session
                             .as_ref()
                             .map(|session| session.network_policy.cancelled.clone());
+                        let process_cancellation = session
+                            .as_ref()
+                            .map(|session| session.network_policy.cancellation.clone());
+                        let cancellation = NetworkRequestCancellation::default();
                         let expected_session = session.as_ref().map(Arc::downgrade);
                         let policy_request =
                             (process_id_valid && host_valid).then_some(NetworkPolicyRequest {
@@ -697,26 +797,36 @@ impl ExecServerClient {
                                 command: None,
                                 exec_policy_hint: None,
                                 execution_id: None,
+                                cancellation: Some(cancellation.clone()),
                             });
                         let inner = Arc::downgrade(&inner);
                         let rpc_client = Arc::downgrade(&rpc_client);
                         let connection_cancelled = connection_cancelled.clone();
-                        tokio::spawn(async move {
+                        let task_span = request_outcome.span.clone();
+                        let task = async move {
                             let _request_guard = request_guard;
                             let decision = match (controller, policy_request, process_cancelled) {
                                 (Some(controller), Some(request), Some(process_cancelled)) => {
-                                    // Core's pending-approval guard makes dropping this
-                                    // future on process removal or deadline fail closed.
+                                    // Keep the decision future outside select/timeout so its
+                                    // guard sees the cancellation cause before it is dropped.
+                                    let mut decision = controller.decider.decide(request);
                                     tokio::select! {
                                         biased;
-                                        _ = connection_cancelled.cancelled() => return,
+                                        _ = connection_cancelled.cancelled() => {
+                                            cancellation.record(NetworkRequestCancellationReason::ConnectionClosed);
+                                            return;
+                                        },
                                         _ = process_cancelled.cancelled() => {
+                                            cancellation.record(process_cancellation.as_ref()
+                                                .and_then(NetworkRequestCancellation::reason)
+                                                .unwrap_or(NetworkRequestCancellationReason::ProcessCancelled));
                                             NetworkDecision::deny(NETWORK_POLICY_DENIAL_REASON)
                                         }
-                                        decision = timeout(
+                                        result = timeout(
                                             controller.timeout,
-                                            controller.decider.decide(request),
-                                        ) => decision.unwrap_or_else(|_| {
+                                            &mut decision,
+                                        ) => result.unwrap_or_else(|_| {
+                                            cancellation.record(NetworkRequestCancellationReason::TimedOut);
                                             NetworkDecision::deny(NETWORK_POLICY_DENIAL_REASON)
                                         }),
                                     }
@@ -774,7 +884,8 @@ impl ExecServerClient {
                             } else {
                                 request_outcome.complete("success");
                             }
-                        });
+                        };
+                        tokio::spawn(task.instrument(task_span));
                     }
                     RpcClientEvent::Notification(notification) => {
                         if let Err(error) = handle_server_notification(&inner, notification).await {
@@ -796,16 +907,27 @@ impl ExecServerClient {
     }
 }
 
-pub(crate) fn registry_recovery_retry_delay(retry_key: &str, attempt: u32) -> Duration {
-    let multiplier = 1_u32.checked_shl(attempt.min(4)).unwrap_or(u32::MAX);
-    let base_delay = REGISTRY_RECOVERY_INITIAL_RETRY_INTERVAL
-        .saturating_mul(multiplier)
-        .min(REGISTRY_RECOVERY_MAX_RETRY_INTERVAL);
-    let base_millis = base_delay.as_millis() as u64;
-    let mut hasher = DefaultHasher::new();
-    retry_key.hash(&mut hasher);
-    attempt.hash(&mut hasher);
-    Duration::from_millis(base_millis + hasher.finish() % (base_millis / 2 + 1))
+pub(crate) fn is_retryable_recovery_error(error: &ExecServerError) -> bool {
+    if error.application_network_policy_denial().is_some() {
+        return false;
+    }
+    if let ExecServerError::ConnectionAttempt(error) = error {
+        return is_retryable_recovery_error(error.as_ref());
+    }
+    is_transport_closed_error(error)
+        || matches!(
+            error,
+            ExecServerError::ProvisioningFailed(_)
+                | ExecServerError::WebSocketConnectTimeout { .. }
+                | ExecServerError::WebSocketConnect { .. }
+                | ExecServerError::InitializeTimedOut { .. }
+        )
+        || is_retryable_registry_error(error)
+        || matches!(
+            error,
+            ExecServerError::Server { code, .. }
+                if *code == SESSION_ALREADY_ATTACHED_ERROR_CODE
+        )
 }
 
 pub(crate) fn is_retryable_registry_error(error: &ExecServerError) -> bool {
@@ -826,23 +948,29 @@ pub(crate) fn is_retryable_registry_error(error: &ExecServerError) -> bool {
             if status.is_server_error()
                 || *status == http::StatusCode::REQUEST_TIMEOUT
                 || *status == http::StatusCode::TOO_MANY_REQUESTS
+    ) || is_environment_offline_error(error)
+}
+
+pub(crate) fn is_environment_offline_error(error: &ExecServerError) -> bool {
+    matches!(
+        error,
+        ExecServerError::EnvironmentRegistryHttp { status, code, .. }
+            if *status == http::StatusCode::CONFLICT
+                && code.as_deref() == Some("environment_offline")
     )
 }
 
-pub(crate) fn is_retryable_recovery_error(error: &ExecServerError) -> bool {
-    is_transport_closed_error(error)
-        || matches!(
-            error,
-            ExecServerError::WebSocketConnectTimeout { .. }
-                | ExecServerError::WebSocketConnect { .. }
-                | ExecServerError::InitializeTimedOut { .. }
-        )
-        || is_retryable_registry_error(error)
-        || matches!(
-            error,
-            ExecServerError::Server { code, .. }
-                if *code == SESSION_ALREADY_ATTACHED_ERROR_CODE
-        )
+pub(crate) fn registry_recovery_retry_delay(retry_key: &str, attempt: u32) -> Duration {
+    let multiplier = 1_u32.checked_shl(attempt.min(4)).unwrap_or(u32::MAX);
+    let base_delay = REGISTRY_RECOVERY_INITIAL_RETRY_INTERVAL
+        .saturating_mul(multiplier)
+        .min(REGISTRY_RECOVERY_MAX_RETRY_INTERVAL);
+    let base_millis = base_delay.as_millis() as u64;
+    let mut hasher = DefaultHasher::new();
+    retry_key.hash(&mut hasher);
+    attempt.hash(&mut hasher);
+
+    Duration::from_millis(base_millis + hasher.finish() % (base_millis / 2 + 1))
 }
 
 #[cfg(test)]

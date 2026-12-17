@@ -1,9 +1,5 @@
-//! 域名/主机策略原语（移植自 codex network-proxy `policy.rs`）。
-//!
-//! 对位 codex 529cd6b860：域名通配匹配（`DomainPatternSet`）与主机归一化
-//! （`normalize_host` / `unscoped_ip_literal` / `is_global_wildcard_domain_pattern`）
-//! 的本体已迁至 `domain_matcher.rs`，此处仅作 re-export 保持既有 import 路径。
-
+#[cfg(test)]
+use crate::NetworkMode;
 use crate::domain_matcher::DomainPatternSet;
 use crate::domain_matcher::GlobalWildcard;
 pub(crate) use crate::domain_matcher::is_global_wildcard_domain_pattern;
@@ -16,7 +12,7 @@ use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use url::Host as UrlHost;
 
-/// 策略评估用的归一化主机字符串。
+/// A normalized host string for policy evaluation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Host(String);
 
@@ -32,7 +28,28 @@ impl Host {
     }
 }
 
-/// 主机是 loopback 主机名或 IP 字面量时返回 true。
+/// Interpret numeric host spellings without consulting DNS. System resolvers
+/// also accept shortened, integer, octal and hexadecimal IPv4 forms.
+pub(crate) fn numeric_host_address(host: &str) -> Option<IpAddr> {
+    let host = unscoped_ip_literal(host).unwrap_or(host);
+    if let Ok(ip) = host.parse() {
+        return Some(ip);
+    }
+    if !host.as_bytes().first()?.is_ascii_digit()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b'x' | b'X'))
+    {
+        return None;
+    }
+    match UrlHost::parse(host).ok()? {
+        UrlHost::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        _ => None,
+    }
+}
+
+/// Returns true if the host is a loopback hostname or IP literal.
+#[cfg(test)]
 pub fn is_loopback_host(host: &Host) -> bool {
     let host = host.as_str();
     let host = unscoped_ip_literal(host).unwrap_or(host);
@@ -45,6 +62,13 @@ pub fn is_loopback_host(host: &Host) -> bool {
     false
 }
 
+/// The local-binding exception applies only to localhost and non-public IP literals.
+pub(crate) fn is_local_literal(host: &str) -> bool {
+    let unscoped = unscoped_ip_literal(host).unwrap_or(host);
+    host == "localhost" || unscoped.parse::<IpAddr>().is_ok_and(is_non_public_ip)
+}
+
+/// Classifies IP literals excluded from public network destinations; does not resolve DNS.
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_non_public_ipv4(ip),
@@ -53,8 +77,9 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
-    // 尽量使用标准库分类助手（语义更清晰）；CGNAT、TEST-NET 等尚未被稳定
-    // stdlib 助手覆盖的网段回退到 CIDR 检查。
+    // Use the standard library classification helpers where possible; they encode the intent more
+    // clearly than hand-rolled range checks. Some non-public ranges (e.g., CGNAT and TEST-NET
+    // blocks) are not covered by stable stdlib helpers yet, so we fall back to CIDR checks.
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
@@ -84,7 +109,6 @@ fn ipv4_in_cidr(ip: Ipv4Addr, base: [u8; 4], prefix: u8) -> bool {
 
 /// Private unicast ranges that may be reachable through an upstream VPN proxy.
 /// Loopback, link-local, and other special-use addresses retain their normal routing.
-/// 对位 codex 39f4277087 policy.rs（proxy_private_ips_via_upstream 旋钮的判定原语）。
 pub(crate) fn is_private_network_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ipv4_in_cidr(ip, [100, 64, 0, 0], /*prefix*/ 10),
@@ -99,12 +123,12 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4() {
         return is_non_public_ipv4(v4) || ip.is_loopback();
     }
-    // 从 SSRF 防护出发，凡非全局可路由地址一律按"本地"处理：
+    // Treat anything that isn't globally routable as "local" for SSRF prevention. In particular:
     //  - `::1` loopback
     //  - `fc00::/7` unique-local (RFC 4193)
     //  - `fe80::/10` link-local
     //  - `::` unspecified
-    //  - multicast 段
+    //  - multicast ranges
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -112,7 +136,6 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
 }
 
-// 对位 codex 529cd6b860：globset 编译入口替换为 DomainPatternSet 编译入口。
 pub(crate) fn compile_allowlist(patterns: &[String]) -> Result<DomainPatternSet> {
     DomainPatternSet::new(patterns, GlobalWildcard::Allow)
 }
@@ -129,7 +152,7 @@ pub(crate) enum DomainPattern {
 }
 
 impl DomainPattern {
-    /// 为约束比较解析策略模式，域名部分用 `url` 校验。
+    /// Parse a policy pattern for constraint comparisons, validating domain parts with `url`.
     pub(crate) fn parse_for_constraints(input: &str) -> Self {
         let input = input.trim();
         if input.is_empty() {
@@ -218,20 +241,17 @@ fn is_strict_subdomain(child: &str, parent: &str) -> bool {
 mod tests {
     use super::*;
 
-    use crate::NetworkMode;
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn method_allowed_proxy_mode_allows_everything() {
+    fn method_allowed_proxy_allows_everything() {
         assert!(NetworkMode::Proxy.allows_method("GET"));
         assert!(NetworkMode::Proxy.allows_method("POST"));
         assert!(NetworkMode::Proxy.allows_method("CONNECT"));
     }
 
     #[test]
-    fn method_allowed_none_mode_allows_nothing() {
-        // 适配层：nova 线上 NetworkMode 只有 None|Proxy（对位 codex Limited|Full 的
-        // 裁剪映射）；None = 无网络访问，所有方法一律拒绝。
+    fn method_allowed_none_denies_everything() {
         assert!(!NetworkMode::None.allows_method("GET"));
         assert!(!NetworkMode::None.allows_method("HEAD"));
         assert!(!NetworkMode::None.allows_method("OPTIONS"));
@@ -241,7 +261,6 @@ mod tests {
 
     #[test]
     fn compile_globset_normalizes_trailing_dots() {
-        // 对位 codex 529cd6b860：globset 编译入口替换为 DomainPatternSet 编译入口。
         let set = compile_denylist(&["Example.COM.".to_string()]).unwrap();
 
         assert_eq!(true, set.is_match("example.com"));
@@ -266,9 +285,8 @@ mod tests {
         assert_eq!(false, set.is_match("foo.region1.v2.argotunnel.com"));
     }
 
-    // 对位 codex 39f4277087：Keep this table one-for-one with the browser
-    // network-policy matchers' question-mark contract cases so grammar changes
-    // are checked on both sides.
+    // Keep this table one-for-one with the browser network-policy matchers'
+    // question-mark contract cases so grammar changes are checked on both sides.
     #[test]
     fn compile_globset_supports_question_mark_wildcards() -> Result<()> {
         for (pattern, host, expected) in [
@@ -366,6 +384,4 @@ mod tests {
         assert!(is_non_public_ip("fe80::1".parse().unwrap()));
         assert!(is_non_public_ip("fc00::1".parse().unwrap()));
     }
-    // 对位 codex 529cd6b860：`normalize_host_*` 测试随 normalize_host 本体迁至
-    // `domain_matcher_tests.rs`。
 }

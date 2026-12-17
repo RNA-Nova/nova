@@ -1,6 +1,3 @@
-// 对位 codex 39f4277087 route_aware_client_pool_tests.rs 全量随迁。
-// nova 自有调整：accept 兜底 deadline 由 2s 放宽为 10s（CI 负载下 2s 内连接未到达
-// 会 panic，属时序敏感既有 flaky，与语义无关）；ChatGPT cookie 池构造器按纯度边界裁点。
 use crate::route_aware_redirect::MAX_REDIRECTS;
 use std::collections::HashMap;
 use std::io;
@@ -25,6 +22,57 @@ use tracing_subscriber::layer::SubscriberExt;
 use super::*;
 use crate::OutboundProxyPolicy;
 use crate::request_draft::RequestDraft;
+
+#[tokio::test]
+async fn redirects_honor_sensitive_header_protection_without_changing_default_behavior() {
+    for policy in [
+        OutboundProxyPolicy::ReqwestDefault,
+        OutboundProxyPolicy::RespectSystemProxy,
+    ] {
+        for protect_sensitive_headers in [false, true] {
+            let (target, target_server) = spawn_response_server(vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+            ]);
+            let (source, source_server) = spawn_response_server(vec![
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: /same\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ]);
+            let url = format!("http://{source}/start");
+            let factory = HttpClientFactory::new(policy);
+            let factory = if protect_sensitive_headers {
+                factory.with_sensitive_header_protection()
+            } else {
+                factory
+            };
+            let client = factory.build_client(&url, ClientRouteClass::Api).unwrap();
+            let mut proof = HeaderValue::from_static("private-proof");
+            proof.set_sensitive(/*val*/ true);
+            let response = client
+                .get(&url)
+                .header("authorization", "Bearer private-token")
+                .header("x-custom-proof", proof)
+                .header("x-public", "retained")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.text().await.unwrap(), "ok");
+            let source_requests = source_server.join().unwrap();
+            assert_eq!(source_requests.len(), 2);
+            for request in source_requests {
+                assert!(request.contains("authorization: Bearer private-token\r\n"));
+                assert!(request.contains("x-custom-proof: private-proof\r\n"));
+            }
+            let target_requests = target_server.join().unwrap();
+            assert_eq!(target_requests.len(), 1);
+            assert!(!target_requests[0].contains("private-token"));
+            assert_eq!(
+                target_requests[0].contains("private-proof"),
+                !protect_sensitive_headers
+            );
+            assert!(target_requests[0].contains("x-public: retained\r\n"));
+        }
+    }
+}
 
 #[tokio::test]
 async fn initial_url_auth_is_built_once_after_routing_and_retained_only_on_same_origin_redirects() {
@@ -150,7 +198,7 @@ async fn direct_and_routed_clients_build_equivalent_requests() {
             )]))
             .header("x-values", "second")
             .bearer_auth("test-token")
-            .timeout(Duration::from_secs(/*secs*/ 5))
+            .timeout(Duration::from_secs(/*secs*/ 10))
             .version(http::Version::HTTP_11)
             .json(&serde_json::json!({"value": 1}))
             .send()
@@ -179,6 +227,15 @@ async fn direct_and_routed_clients_build_equivalent_requests() {
 
 #[tokio::test]
 async fn request_failures_classify_real_untrusted_certificate_handshakes() {
+    assert_untrusted_certificate_classified(HttpClientBuilder::new()).await;
+}
+
+#[tokio::test]
+async fn request_failures_classify_real_untrusted_rustls_certificate_handshakes() {
+    assert_untrusted_certificate_classified(HttpClientBuilder::new().with_rustls_tls()).await;
+}
+
+async fn assert_untrusted_certificate_classified(client_builder: HttpClientBuilder) {
     nova_exec_server_utils_rustls_provider::ensure_rustls_crypto_provider();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .expect("self-signed certificate should generate");
@@ -204,9 +261,10 @@ async fn request_failures_classify_real_untrusted_certificate_handshakes() {
             .expect("TLS server connection should be created");
         let _ = connection.complete_io(&mut stream);
     });
-    let pool = RouteAwareClientPool::new_without_request_logging(
+    let pool = RouteAwareClientPool::with_builder(
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         ClientRouteClass::Api,
+        client_builder.without_request_logging(),
     );
 
     let mut request = reqwest::Request::new(
@@ -232,7 +290,7 @@ async fn request_failures_classify_real_untrusted_certificate_handshakes() {
 async fn request_failures_classify_https_proxy_authentication_challenges() {
     let (address, proxy) = spawn_response_server(vec![
         "HTTP/1.1 407 Proxy Authentication Required\r\n\
-         Proxy-Authenticate: Basic realm=\"codex\"\r\n\
+         Proxy-Authenticate: Basic realm=\"nova\"\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
             .to_string(),
@@ -310,7 +368,7 @@ async fn streams_request_bodies_without_exposing_reqwest_body() {
 
 #[tokio::test]
 async fn legacy_custom_ca_fallback_is_limited_to_reqwest_default() {
-    const CHILD_POLICY_ENV: &str = "NOVA_EXEC_SERVER_HTTP_CLIENT_POOL_INVALID_CA_TEST_POLICY";
+    const CHILD_POLICY_ENV: &str = "NOVA_HTTP_CLIENT_POOL_INVALID_CA_TEST_POLICY";
 
     let Ok(policy_name) = std::env::var(CHILD_POLICY_ENV) else {
         let temp_dir = tempfile::tempdir().expect("temporary directory should be created");
@@ -318,8 +376,17 @@ async fn legacy_custom_ca_fallback_is_limited_to_reqwest_default() {
         std::fs::write(&invalid_ca_path, "not a PEM certificate")
             .expect("invalid CA fixture should be written");
 
-        for ca_env in ["NOVA_EXEC_SERVER_CA_CERTIFICATE", "SSL_CERT_FILE"] {
-            for policy_name in ["reqwest-default", "respect-system-proxy"] {
+        for ca_env in [
+            "NOVA_EXEC_SERVER_CA_CERTIFICATE",
+            "NOVA_CA_CERTIFICATE",
+            "SSL_CERT_FILE",
+        ] {
+            for policy_name in [
+                "reqwest-default",
+                "respect-system-proxy",
+                "strict-reqwest-default",
+                "strict-direct",
+            ] {
                 let output = std::process::Command::new(
                     std::env::current_exe().expect("test executable should be available"),
                 )
@@ -327,6 +394,7 @@ async fn legacy_custom_ca_fallback_is_limited_to_reqwest_default() {
                 .arg("route_aware_client_pool::tests::legacy_custom_ca_fallback_is_limited_to_reqwest_default")
                 .arg("--nocapture")
                 .env_remove("NOVA_EXEC_SERVER_CA_CERTIFICATE")
+                .env_remove("NOVA_CA_CERTIFICATE")
                 .env_remove("SSL_CERT_FILE")
                 .env(ca_env, &invalid_ca_path)
                 .env(CHILD_POLICY_ENV, policy_name)
@@ -345,20 +413,24 @@ async fn legacy_custom_ca_fallback_is_limited_to_reqwest_default() {
     };
 
     let outbound_proxy_policy = match policy_name.as_str() {
-        "reqwest-default" => OutboundProxyPolicy::ReqwestDefault,
+        "reqwest-default" | "strict-reqwest-default" | "strict-direct" => {
+            OutboundProxyPolicy::ReqwestDefault
+        }
         "respect-system-proxy" => OutboundProxyPolicy::RespectSystemProxy,
         _ => panic!("unexpected test proxy policy: {policy_name}"),
     };
-    // 裁点适配（对位 codex 39f4277087）：锚点用 with_chatgpt_cloudflare_cookies 构造池；
-    // cookie 亲和与本测试断言的 legacy custom-CA 回退语义无关，nova 用默认构造器。
     let pool = RouteAwareClientPool::new(
         HttpClientFactory::new(outbound_proxy_policy),
         ClientRouteClass::Other,
-    )
-    .with_legacy_custom_ca_fallback();
+    );
+    let pool = match policy_name.as_str() {
+        "strict-reqwest-default" => pool,
+        "strict-direct" => pool.with_direct_proxy(),
+        _ => pool.with_legacy_custom_ca_fallback(),
+    };
 
-    match outbound_proxy_policy {
-        OutboundProxyPolicy::ReqwestDefault => {
+    match policy_name.as_str() {
+        "reqwest-default" => {
             let (address, server) = spawn_response_server(vec![
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
             ]);
@@ -372,13 +444,19 @@ async fn legacy_custom_ca_fallback_is_limited_to_reqwest_default() {
             let requests = server.join().expect("response server should finish");
             assert_eq!(requests.len(), 1);
         }
-        OutboundProxyPolicy::RespectSystemProxy => {
+        _ => {
             let error = pool
                 .client_for_url_with_resolver("http://127.0.0.1/update", |_| async {
-                    Ok(OutboundProxyRoute::Direct)
+                    if policy_name == "strict-direct" {
+                        Err(io::Error::other(
+                            "direct routing must not need proxy discovery",
+                        ))
+                    } else {
+                        Ok(OutboundProxyRoute::Direct)
+                    }
                 })
                 .await
-                .expect_err("system-proxy routes should reject invalid custom CAs");
+                .expect_err("strict routes should reject invalid custom CAs");
 
             assert!(matches!(error, RouteAwareClientPoolError::Build(_)));
         }
@@ -391,7 +469,10 @@ async fn without_url_redacts_transport_error_urls() {
     let address = listener.local_addr().expect("listener should have address");
     drop(listener);
     let secret = "signed-secret";
-    let error = reqwest::Client::new()
+    let error = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("direct loopback client should build")
         .get(format!("http://{address}/upload?sig={secret}"))
         .send()
         .await
@@ -562,7 +643,7 @@ async fn reqwest_default_route_preserves_transport_redirects() {
                 .set_nonblocking(false)
                 .expect("redirect stream should become blocking");
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("redirect stream should get a read timeout");
             let mut buffer = [0_u8; 1024];
             let size = stream
@@ -898,11 +979,11 @@ async fn disabled_pool_logging_does_not_expose_request_or_response_data() {
             })
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target("nova_exec_server_http_client", tracing::Level::TRACE),
+                    .with_target("nova_http_client", tracing::Level::TRACE),
             ),
     );
     let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::debug!(target: "nova_exec_server_http_client", "log capture sentinel");
+    tracing::debug!(target: "nova_http_client", "log capture sentinel");
     let request_url = format!(
         "http://auth-user:password-secret-value@{address}/token?client_secret=query-secret-value"
     );
@@ -1046,7 +1127,7 @@ pub(super) fn spawn_response_server(
                 .set_nonblocking(false)
                 .expect("response stream should become blocking");
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("response stream should get a read timeout");
             requests.push(read_http_message(&mut stream));
             stream

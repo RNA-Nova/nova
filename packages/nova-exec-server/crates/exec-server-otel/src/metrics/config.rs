@@ -1,9 +1,11 @@
 use crate::config::OtelExporter;
+use crate::headers_helper::HeadersHelper;
 use crate::metrics::Result;
 use crate::metrics::validation::validate_tag_key;
 use crate::metrics::validation::validate_tag_value;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -14,6 +16,7 @@ pub enum MetricsExporter {
 
 #[derive(Clone, Debug)]
 pub struct MetricsConfig {
+    pub(crate) headers_helper: Option<Arc<HeadersHelper>>,
     pub(crate) environment: String,
     pub(crate) service_name: String,
     pub(crate) service_version: String,
@@ -32,6 +35,7 @@ impl MetricsConfig {
         exporter: OtelExporter,
     ) -> Self {
         Self {
+            headers_helper: None,
             environment: environment.into(),
             service_name: service_name.into(),
             service_version: service_version.into(),
@@ -53,6 +57,7 @@ impl MetricsConfig {
         exporter: InMemoryMetricExporter,
     ) -> Self {
         Self {
+            headers_helper: None,
             environment: environment.into(),
             service_name: service_name.into(),
             service_version: service_version.into(),

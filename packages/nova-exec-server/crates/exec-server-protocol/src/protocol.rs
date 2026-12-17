@@ -13,6 +13,7 @@ use nova_exec_server_shell_command::shell_detect::DetectedShell;
 use nova_exec_server_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::JSONRPCErrorError;
 use crate::ProcessId;
@@ -38,6 +39,9 @@ pub const FS_CLOSE_METHOD: &str = "fs/close";
 pub const FS_WRITE_FILE_METHOD: &str = "fs/writeFile";
 pub const FS_CREATE_DIRECTORY_METHOD: &str = "fs/createDirectory";
 pub const FS_GET_METADATA_METHOD: &str = "fs/getMetadata";
+pub const FS_GET_METADATA_BATCH_METHOD: &str = "fs/getMetadataBatch";
+pub const FS_WATCH_MISSING_METHOD: &str = "fs/watchMissing";
+pub const FS_MISSING_CHANGED_METHOD: &str = "fs/missingChanged";
 pub const FS_CANONICALIZE_METHOD: &str = "fs/canonicalize";
 pub const FS_READ_DIRECTORY_METHOD: &str = "fs/readDirectory";
 pub const FS_WALK_METHOD: &str = "fs/walk";
@@ -146,6 +150,18 @@ pub struct EnvironmentCapabilities {
     /// Whether `exec` accepts instructions for launching an executor-local network proxy.
     #[serde(default)]
     pub network_proxy_launch: bool,
+    /// Whether managed review-domain selectors are supported by the network proxy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_proxy_review_domains: bool,
+    /// Whether managed Linux commands support transparent TCP capture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_proxy_transparent_tcp: bool,
+    /// Whether this executor supports ordered per-path metadata results in one request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fs_metadata_batch: bool,
+    /// Whether missing metadata paths can be watched on this physical connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fs_watch_missing: bool,
     /// Whether this executor supports the `environmentConfig/read` request.
     #[serde(default)]
     pub environment_config_read: bool,
@@ -257,6 +273,10 @@ impl EnvironmentInfo {
                 // networkProxy 启动指令 + network/policyRequest 回调 +
                 // network/policyDecision 审计通知）——如实宣告 true
                 network_proxy_launch: true,
+                network_proxy_review_domains: true,
+                network_proxy_transparent_tcp: cfg!(target_os = "linux"),
+                fs_metadata_batch: true,
+                fs_watch_missing: cfg!(target_os = "linux"),
                 // environmentConfig/read 已恢复（v1.4 nova 语义：executor 代读
                 // 本机 user/project 配置层回传，不合并不裁决）——能力位如实宣告 true
                 environment_config_read: true,
@@ -311,13 +331,13 @@ impl From<DetectedShell> for ShellInfo {
 /// Optional tool attribution for executor telemetry and child environments, not authorization.
 ///
 /// 线上形状对位 codex `ExecMetadata`：nova 侧用于遥测归因与子进程环境标签
-/// （对位 codex 9b738582b1），不参与任何鉴权/调度决策。codex 的 `threadId`
-/// 是其 `ThreadId` 新型别的字符串序列化（UUID），nova 侧以透明字符串收取，线上形状一致。
+/// （对位 codex 9b738582b1），不参与任何鉴权/调度决策。`threadId` 与上游
+/// `ThreadId` 一样仅接受 UUID，序列化为规范 UUID 字符串。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
+    pub thread_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
@@ -362,6 +382,18 @@ pub struct ExecParams {
     /// Optional instructions for starting an executor-local managed-network proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_proxy: Option<RemoteNetworkProxyLaunchConfig>,
+}
+
+impl ExecParams {
+    pub fn requests_transparent_tcp(&self) -> bool {
+        self.network_proxy
+            .as_ref()
+            .is_some_and(|launch| launch.proxy.transparent_tcp)
+            || self
+                .managed_network
+                .as_ref()
+                .is_some_and(|ctx| ctx.transparent_tcp)
+    }
 }
 
 /// Executor ingress for process requests from clients that may omit the sandbox policy cwd.
@@ -487,6 +519,27 @@ pub struct ExecEnvPolicy {
     pub exclude: Vec<String>,
     pub r#set: HashMap<String, String>,
     pub include_only: Vec<String>,
+}
+
+/// Optional JSON-RPC error data for a rejected `process/start`.
+/// （对位 codex 0.172 ProcessStartErrorData：spawn 与 sandbox 失败的结构化
+/// 分类——客户端据此区分"二进制不存在/权限拒绝/启动失败/沙箱不可用/
+/// 沙箱准备失败"，而非只有无结构错误文本。）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProcessStartErrorData {
+    SpawnNotFound,
+    SpawnPermissionDenied,
+    SpawnFailed,
+    SandboxUnavailable,
+    SandboxPreparation,
+}
+
+impl ProcessStartErrorData {
+    pub fn attach_to(self, mut error: JSONRPCErrorError) -> JSONRPCErrorError {
+        error.data = Some(serde_json::json!(self));
+        error
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,6 +844,56 @@ pub struct FsGetMetadataResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FsGetMetadataBatchParams {
+    pub paths: Vec<PathUri>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_symlinks: Option<bool>,
+    pub sandbox: Option<FileSystemSandboxContext>,
+}
+
+/// Filesystem RPC wire request; the sandbox policy cwd may be omitted (ingress-resolved).
+/// （对位 codex `WireFsGetMetadataBatchParams`；v1.11 终态：策略目录只经
+/// policyContext 承载，与其他 fs 方法同一纪律——此前该端点直接把内部平铺
+/// FileSystemSandboxContext 摆上线，Rust 服务端要求平铺 cwd、Python 客户端按
+/// 公共 policyContext 发送，跨端带 sandbox 调用必被拒。）
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireFsGetMetadataBatchParams {
+    paths: Vec<PathUri>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follow_symlinks: Option<bool>,
+    sandbox: Option<WireFileSystemSandboxContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsGetMetadataBatchResponse {
+    pub results: Vec<Result<FsGetMetadataResponse, JSONRPCErrorError>>,
+}
+
+/// One unsandboxed metadata observation per connection. A newer id supersedes the prior watch.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsWatchMissingParams {
+    pub watch_id: u64,
+    pub missing: Vec<PathUri>,
+    pub present: Option<PathUri>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsWatchMissingResponse {
+    pub watching: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsMissingChangedNotification {
+    pub watch_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FsCanonicalizeParams {
     pub path: PathUri,
     pub sandbox: Option<FileSystemSandboxContext>,
@@ -941,6 +1044,7 @@ impl_wire_filesystem_request! {
     WireFsWriteFileParams => FsWriteFileParams { path, data_base64, follow_symlinks },
     WireFsCreateDirectoryParams => FsCreateDirectoryParams { path, recursive, follow_symlinks },
     WireFsGetMetadataParams => FsGetMetadataParams { path, follow_symlinks },
+    WireFsGetMetadataBatchParams => FsGetMetadataBatchParams { paths, follow_symlinks },
     WireFsCanonicalizeParams => FsCanonicalizeParams { path },
     WireFsReadDirectoryParams => FsReadDirectoryParams { path },
     WireFsWalkParams => FsWalkParams { path, options },
@@ -1172,6 +1276,25 @@ mod tests {
     }
 
     #[test]
+    fn exec_metadata_thread_id_requires_uuid() {
+        assert!(
+            serde_json::from_value::<ExecMetadata>(serde_json::json!({
+                "threadId": "thread-1"
+            }))
+            .is_err()
+        );
+
+        let metadata: ExecMetadata = serde_json::from_value(serde_json::json!({
+            "threadId": "019D25F0-6728-7CE2-908F-C3C187323E5B"
+        }))
+        .expect("valid thread UUID");
+        assert_eq!(
+            serde_json::to_value(metadata).expect("serialize metadata")["threadId"],
+            "019d25f0-6728-7ce2-908f-c3c187323e5b"
+        );
+    }
+
+    #[test]
     fn exec_params_keeps_proxy_launch_separate_from_sandbox_facts() {
         let cwd =
             PathUri::from_host_native_path(std::env::current_dir().expect("current directory"))
@@ -1179,7 +1302,11 @@ mod tests {
         let params = ExecParams {
             process_id: ProcessId::from("managed-network"),
             metadata: Some(ExecMetadata {
-                thread_id: Some("thread-1".to_string()),
+                thread_id: Some(
+                    "019d25f0-6728-7ce2-908f-c3c187323e5b"
+                        .parse()
+                        .expect("valid thread UUID"),
+                ),
                 tool_call_id: Some("call-1".to_string()),
             }),
             argv: vec!["true".to_string()],
@@ -1193,6 +1320,7 @@ mod tests {
             sandbox: None,
             enforce_managed_network: true,
             managed_network: Some(ManagedNetworkSandboxContext {
+                transparent_tcp: false,
                 loopback_ports: vec![43123, 48081],
                 allow_local_binding: false,
                 allow_unix_sockets: vec!["/tmp/allowed.sock".to_string()],
@@ -1299,6 +1427,7 @@ mod tests {
                 sandbox: None,
                 enforce_managed_network: true,
                 managed_network: Some(ManagedNetworkSandboxContext {
+                    transparent_tcp: false,
                     loopback_ports: vec![43123],
                     allow_local_binding: true,
                     allow_unix_sockets: Vec::new(),
@@ -1348,6 +1477,10 @@ mod tests {
             capabilities,
             EnvironmentCapabilities {
                 network_proxy_launch: true,
+                network_proxy_review_domains: false,
+                network_proxy_transparent_tcp: false,
+                fs_metadata_batch: false,
+                fs_watch_missing: false,
                 environment_config_read: false,
                 sandboxed_file_streaming: false,
                 file_write_streaming: false,
@@ -2021,7 +2154,7 @@ mod tests {
 
         let expected = serde_json::json!({
             "processId": "proc-golden",
-            "metadata": { "threadId": "thread-1", "toolCallId": "call-1" },
+            "metadata": { "threadId": "019d25f0-6728-7ce2-908f-c3c187323e5b", "toolCallId": "call-1" },
             "argv": ["zsh", "-lc", "echo hi"],
             "cwd": "file:///workspace/app",
             "envPolicy": {
@@ -2207,7 +2340,11 @@ mod tests {
         let params = ExecParams {
             process_id: ProcessId::from("proc-send"),
             metadata: Some(ExecMetadata {
-                thread_id: Some("thread-1".to_string()),
+                thread_id: Some(
+                    "019d25f0-6728-7ce2-908f-c3c187323e5b"
+                        .parse()
+                        .expect("valid thread UUID"),
+                ),
                 tool_call_id: Some("call-1".to_string()),
             }),
             argv: vec!["true".to_string()],

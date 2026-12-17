@@ -64,7 +64,7 @@ def test_initialize_response_with_environment_info():
 
 
 def test_environment_capabilities_full_wire_shape():
-    """能力位镜像完整性：9 位全量（对照 RS `EnvironmentCapabilities` 与
+    """能力位镜像完整性：13 位全量（对照 RS `EnvironmentCapabilities` 与
     `local()` 宣告值）——camelCase 别名逐一解析、缺省全 false、显式值
     roundtrip 不丢位（防漏位）。
 
@@ -76,9 +76,13 @@ def test_environment_capabilities_full_wire_shape():
     """
     from nova_exec_protocol import EnvironmentCapabilities
 
-    # 9 位全量显式 true：逐位钉住 camelCase 别名 → snake 属性映射
+    # 13 位全量显式 true：逐位钉住 camelCase 别名 → snake 属性映射
     wire_full = {
         "networkProxyLaunch": True,
+        "networkProxyReviewDomains": True,
+        "networkProxyTransparentTcp": True,
+        "fsMetadataBatch": True,
+        "fsWatchMissing": True,
         "environmentConfigRead": True,
         "sandboxedFileStreaming": True,
         "fileWriteStreaming": True,
@@ -90,6 +94,10 @@ def test_environment_capabilities_full_wire_shape():
     }
     caps = EnvironmentCapabilities.model_validate(wire_full)
     assert caps.network_proxy_launch is True
+    assert caps.network_proxy_review_domains is True
+    assert caps.network_proxy_transparent_tcp is True
+    assert caps.fs_metadata_batch is True
+    assert caps.fs_watch_missing is True
     assert caps.environment_config_read is True
     assert caps.sandboxed_file_streaming is True
     assert caps.file_write_streaming is True
@@ -99,16 +107,20 @@ def test_environment_capabilities_full_wire_shape():
     assert caps.linux_root_write_preserves_devices is True
     assert caps.linux_approved_root_write_preserves_restrictions is True
 
-    # 显式值 roundtrip：dump 回 9 位全量线上形态，再解析不丢字段
+    # 显式值 roundtrip：dump 回 13 位全量线上形态，再解析不丢字段
     # （RS 两个 linux 位 false 时线上省略，serde default 等价于显式 false——
     # py 模型恒出全键，语义一致）
     wire = caps.model_dump(by_alias=True)
     assert wire == wire_full
     assert EnvironmentCapabilities.model_validate(wire) == caps
 
-    # 缺省（旧服务端省略能力位）：9 位逐一回退 false（对位 serde default）
+    # 缺省（旧服务端省略能力位）：13 位逐一回退 false（对位 serde default）
     defaults = EnvironmentCapabilities.model_validate({})
     assert defaults.network_proxy_launch is False
+    assert defaults.network_proxy_review_domains is False
+    assert defaults.network_proxy_transparent_tcp is False
+    assert defaults.fs_metadata_batch is False
+    assert defaults.fs_watch_missing is False
     assert defaults.environment_config_read is False
     assert defaults.sandboxed_file_streaming is False
     assert defaults.file_write_streaming is False
@@ -352,6 +364,18 @@ def test_process_start_params_metadata_roundtrip():
     assert partial.thread_id is None
 
 
+def test_exec_metadata_requires_uuid_thread_id():
+    """threadId 对位 codex ThreadId：拒绝普通字符串并规范化 UUID。"""
+    from nova_exec_protocol import ExecMetadata
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        ExecMetadata(threadId="thread-1")
+
+    metadata = ExecMetadata(threadId="019D25F0-6728-7CE2-908F-C3C187323E5B")
+    assert metadata.thread_id == "019d25f0-6728-7ce2-908f-c3c187323e5b"
+
+
 def test_managed_network_sandbox_context_unix_socket_fields():
     """ManagedNetworkSandboxContext 新增 allowUnixSockets /
     dangerouslyAllowAllUnixSockets roundtrip；旧数据缺席=默认"""
@@ -359,22 +383,68 @@ def test_managed_network_sandbox_context_unix_socket_fields():
 
     ctx = ManagedNetworkSandboxContext.model_validate(
         {
+            "transparentTcp": True,
             "loopbackPorts": [19001],
             "allowLocalBinding": True,
             "allowUnixSockets": ["/tmp/allowed.sock"],
             "dangerouslyAllowAllUnixSockets": True,
         }
     )
+    assert ctx.transparent_tcp is True
     assert ctx.allow_unix_sockets == ["/tmp/allowed.sock"]
     assert ctx.dangerously_allow_all_unix_sockets is True
     wire = ctx.model_dump(by_alias=True)
+    assert wire["transparentTcp"] is True
     assert wire["allowUnixSockets"] == ["/tmp/allowed.sock"]
     assert wire["dangerouslyAllowAllUnixSockets"] is True
     assert ManagedNetworkSandboxContext.model_validate(wire) == ctx
 
     legacy = ManagedNetworkSandboxContext.model_validate({"loopbackPorts": [19001]})
+    assert legacy.transparent_tcp is False
     assert legacy.allow_unix_sockets == []
     assert legacy.dangerously_allow_all_unix_sockets is False
+
+
+def test_fs_metadata_batch_and_watch_missing_wire():
+    from nova_exec_protocol import (
+        FsGetMetadataBatchParams,
+        FsGetMetadataBatchResponse,
+        FsMissingChangedNotification,
+        FsWatchMissingParams,
+        FsWatchMissingResponse,
+    )
+
+    params = FsGetMetadataBatchParams(paths=["file:///tmp/a", "file:///tmp/b"])
+    assert params.model_dump(by_alias=True, exclude_none=True)["paths"] == [
+        "file:///tmp/a",
+        "file:///tmp/b",
+    ]
+    response = FsGetMetadataBatchResponse.model_validate(
+        {
+            "results": [
+                {
+                    "Ok": {
+                        "isDirectory": False,
+                        "isFile": True,
+                        "isSymlink": False,
+                        "size": 1,
+                        "createdAtMs": 2,
+                        "modifiedAtMs": 3,
+                    }
+                },
+                {"Err": {"code": -32004, "message": "missing"}},
+            ]
+        }
+    )
+    assert response.results[0]["Ok"].is_file is True
+    assert response.results[1]["Err"].code == -32004
+
+    watch = FsWatchMissingParams(
+        watchId=7, missing=["file:///tmp/missing"], present="file:///tmp/present"
+    )
+    assert watch.watch_id == 7
+    assert FsWatchMissingResponse(watching=True).watching is True
+    assert FsMissingChangedNotification(watchId=7).watch_id == 7
 
 
 def test_fs_open_params_mode_defaults_read():
@@ -499,7 +569,10 @@ def test_process_start_params_golden_wire_shape():
     """
     expected = {
         "processId": "proc-golden",
-        "metadata": {"threadId": "thread-1", "toolCallId": "call-1"},
+        "metadata": {
+            "threadId": "019d25f0-6728-7ce2-908f-c3c187323e5b",
+            "toolCallId": "call-1",
+        },
         "argv": ["zsh", "-lc", "echo hi"],
         "cwd": "file:///workspace/app",
         "envPolicy": {
@@ -558,6 +631,7 @@ def test_process_start_params_golden_wire_shape():
         },
         "enforceManagedNetwork": True,
         "managedNetwork": {
+            "transparentTcp": False,
             "loopbackPorts": [43123, 48081],
             "allowLocalBinding": False,
             "allowUnixSockets": ["/tmp/allowed.sock"],
@@ -567,10 +641,12 @@ def test_process_start_params_golden_wire_shape():
             "proxy": {
                 "enabled": False,
                 "enableSocks5": False,
+                "transparentTcp": False,
                 "enableSocks5Udp": False,
                 "allowUpstreamProxy": False,
                 "dangerouslyAllowAllUnixSockets": False,
                 "mode": "none",
+                "reviewDomains": [],
                 # RS 金标此处还有 "domains": null / "unixSockets": null
                 # （Option 直出）；py exclude_none 省略，语义等价
                 "allowLocalBinding": False,

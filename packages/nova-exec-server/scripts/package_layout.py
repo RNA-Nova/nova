@@ -18,6 +18,12 @@ METADATA_FILENAME = "nova-package.json"
 RESOURCES_DIRNAME = "nova-resources"
 PATH_DIRNAME = "nova-path"
 CHECKSUMS_FILENAME = "SHA256SUMS"
+WINDOWS_INSTALL_FILENAMES = (
+    "nova-exec-install.ps1",
+    "nova-exec-uninstall.ps1",
+    "start-nova-exec-agent.ps1",
+    "start-nova-exec-agent.vbs",
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,25 @@ def target_spec(target: str) -> TargetSpec:
         ) from None
 
 
+def packaged_executable_files(target: TargetSpec) -> list[Path]:
+    """返回需要执行权限、且在发布时纳入平台签名的相对路径。"""
+    relative = [
+        Path("bin") / target.binary_name("nova-exec-server"),
+        Path(PATH_DIRNAME) / target.binary_name("rg"),
+        Path(PATH_DIRNAME) / target.binary_name("fd"),
+    ]
+    if target.is_linux:
+        relative.append(Path(RESOURCES_DIRNAME) / "bwrap")
+    if target.is_windows:
+        relative.extend(
+            [
+                Path(RESOURCES_DIRNAME) / "nova-command-runner.exe",
+                Path(RESOURCES_DIRNAME) / "nova-windows-sandbox-setup.exe",
+            ]
+        )
+    return relative
+
+
 def prepare_package_dir(package_dir: Path) -> None:
     """准备全新 staging 目录；拒绝覆盖，避免打包误删用户文件。"""
     if package_dir.exists():
@@ -165,6 +190,13 @@ def build_package_dir(
             resources_dir / "nova-windows-sandbox-setup.exe",
             True,
         )
+        install_dir = package_dir / "install"
+        install_dir.mkdir()
+        for filename in WINDOWS_INSTALL_FILENAMES:
+            shutil.copyfile(
+                Path(__file__).resolve().parent / "install" / filename,
+                install_dir / filename,
+            )
 
     metadata = {
         "layoutVersion": LAYOUT_VERSION,
@@ -210,21 +242,11 @@ def validate_package_dir(
                 f"invalid package metadata {key}: {metadata.get(key)!r} != {value!r}"
             )
 
-    required_files = [
-        Path("bin") / entrypoint_name,
-        Path(PATH_DIRNAME) / target.binary_name("rg"),
-        Path(PATH_DIRNAME) / target.binary_name("fd"),
-    ]
+    required_files = packaged_executable_files(target)
     executable_files = list(required_files)
-    if target.is_linux:
-        required_files.append(Path(RESOURCES_DIRNAME) / "bwrap")
-        executable_files.append(Path(RESOURCES_DIRNAME) / "bwrap")
     if target.is_windows:
         required_files.extend(
-            [
-                Path(RESOURCES_DIRNAME) / "nova-command-runner.exe",
-                Path(RESOURCES_DIRNAME) / "nova-windows-sandbox-setup.exe",
-            ]
+            Path("install") / filename for filename in WINDOWS_INSTALL_FILENAMES
         )
     for relative in required_files:
         if not (package_dir / relative).is_file():
@@ -294,13 +316,20 @@ def create_archive(package_dir: Path, destination: Path) -> Path:
     if destination.exists():
         raise RuntimeError(f"archive already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    files = [path for path in sorted(package_dir.rglob("*")) if path.is_file()]
+    paths = sorted(package_dir.rglob("*"))
     if destination.suffix == ".zip":
         with zipfile.ZipFile(
             destination, "w", compression=zipfile.ZIP_DEFLATED
         ) as archive:
-            for path in files:
+            for path in paths:
                 relative = path.relative_to(package_dir).as_posix()
+                if path.is_dir():
+                    info = zipfile.ZipInfo(
+                        f"{relative}/", date_time=(1980, 1, 1, 0, 0, 0)
+                    )
+                    info.external_attr = ((path.stat().st_mode & 0xFFFF) << 16) | 0x10
+                    archive.writestr(info, b"")
+                    continue
                 info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
                 info.external_attr = (path.stat().st_mode & 0xFFFF) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
@@ -311,7 +340,7 @@ def create_archive(package_dir: Path, destination: Path) -> Path:
                 filename="", mode="wb", fileobj=raw, mtime=0
             ) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w") as archive:
-                    for path in files:
+                    for path in paths:
                         info = archive.gettarinfo(
                             str(path), arcname=path.relative_to(package_dir).as_posix()
                         )
@@ -320,6 +349,9 @@ def create_archive(package_dir: Path, destination: Path) -> Path:
                         info.gid = 0
                         info.uname = ""
                         info.gname = ""
+                        if path.is_dir():
+                            archive.addfile(info)
+                            continue
                         with path.open("rb") as handle:
                             archive.addfile(info, handle)
     return destination

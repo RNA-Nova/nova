@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn legacy_session_capability_roots_use_runtime_workspace_roots_for_workspace_root() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let workspace_root = tmp.path().join("workspace");
         let command_cwd = workspace_root.join("subdir");
         std::fs::create_dir_all(&sandbox_home).expect("create nova home");
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn root_capability_sids_only_include_active_roots() {
         let temp = TempDir::new().expect("tempdir");
-        let sandbox_home = temp.path().join("sandbox-home");
+        let sandbox_home = temp.path().join("nova-home");
         let workspace = temp.path().join("workspace");
         let active_root = temp.path().join("active-root");
         let stale_root = temp.path().join("stale-root");
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn legacy_deny_path_includes_nested_active_root_sid() {
         let temp = TempDir::new().expect("tempdir");
-        let sandbox_home = temp.path().join("sandbox-home");
+        let sandbox_home = temp.path().join("nova-home");
         let workspace = temp.path().join("workspace");
         let protected_dir = workspace.join(".nova");
         let nested_root = protected_dir.join("nested-root");
@@ -680,7 +680,7 @@ mod tests {
     #[test]
     fn legacy_capability_roots_use_effective_write_roots() {
         let temp = TempDir::new().expect("tempdir");
-        let sandbox_home = temp.path().join("sandbox-home");
+        let sandbox_home = temp.path().join("nova-home");
         let workspace = temp.path().join("workspace");
         let active_root = temp.path().join("active-root");
         let sandbox_root = sandbox_home.join(".sandbox");
@@ -691,7 +691,7 @@ mod tests {
 
         let writable_roots = vec![
             AbsolutePathBuf::try_from(active_root.as_path()).expect("active root"),
-            AbsolutePathBuf::try_from(sandbox_home.as_path()).expect("sandbox home"),
+            AbsolutePathBuf::try_from(sandbox_home.as_path()).expect("nova home"),
             AbsolutePathBuf::try_from(sandbox_root.as_path()).expect("sandbox root"),
         ];
         let permission_profile = workspace_profile(
@@ -717,7 +717,7 @@ mod tests {
 
         assert!(roots.contains(&dunce::canonicalize(&workspace).expect("workspace")));
         assert!(roots.contains(&dunce::canonicalize(&active_root).expect("active root")));
-        assert!(!roots.contains(&dunce::canonicalize(&sandbox_home).expect("sandbox home")));
+        assert!(!roots.contains(&dunce::canonicalize(&sandbox_home).expect("nova home")));
         assert!(!roots.contains(&dunce::canonicalize(&sandbox_root).expect("sandbox root")));
     }
 }

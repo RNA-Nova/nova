@@ -1,6 +1,5 @@
 //! Preserve native ACL failure causes in both refresh summaries and setup logs.
 //! Recording a diagnostic never changes whether a failed ACL operation is fatal.
-//! （对位 codex dd178bb7ca `windows-sandbox-rs/src/setup_acl_error.rs`）
 
 use anyhow::Error;
 use anyhow::Result;

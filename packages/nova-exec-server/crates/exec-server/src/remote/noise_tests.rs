@@ -140,7 +140,11 @@ async fn registry_requests_do_not_log_sensitive_urls_or_response_headers() -> Re
         environment_id: "environment-requested".to_string(),
         executor_registration_id: "registration-1".to_string(),
     }
-    .validate_harness_key(&harness_public_key, HARNESS_KEY_AUTHORIZATION)
+    .validate_harness_key(
+        &harness_public_key,
+        HARNESS_KEY_AUTHORIZATION,
+        /*stream_id*/ None,
+    )
     .await?;
 
     let logs = String::from_utf8(log_buffer.lock().expect("log buffer lock").clone())?;
@@ -306,7 +310,11 @@ async fn validate_harness_key_requires_explicit_valid_response() {
         environment_id: "environment-requested".to_string(),
         executor_registration_id: "registration-1".to_string(),
     }
-    .validate_harness_key(&harness_public_key, HARNESS_KEY_AUTHORIZATION)
+    .validate_harness_key(
+        &harness_public_key,
+        HARNESS_KEY_AUTHORIZATION,
+        /*stream_id*/ None,
+    )
     .await
     .expect_err("a false validation response must fail closed");
 
@@ -336,7 +344,11 @@ async fn validate_harness_key_does_not_expose_error_body() {
         environment_id: "environment-requested".to_string(),
         executor_registration_id: "registration-1".to_string(),
     }
-    .validate_harness_key(&harness_public_key, HARNESS_KEY_AUTHORIZATION)
+    .validate_harness_key(
+        &harness_public_key,
+        HARNESS_KEY_AUTHORIZATION,
+        /*stream_id*/ None,
+    )
     .await
     .expect_err("validation HTTP error should fail closed");
 

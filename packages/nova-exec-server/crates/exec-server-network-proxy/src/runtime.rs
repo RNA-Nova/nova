@@ -19,7 +19,6 @@ use crate::config::ValidatedUnixSocketPath;
 use crate::domain_matcher::DomainPatternSet;
 use crate::network_policy::NetworkPolicyAuditObserver;
 use crate::policy::Host;
-use crate::policy::is_loopback_host;
 use crate::policy::is_non_public_ip;
 use crate::policy::normalize_host;
 use crate::policy::unscoped_ip_literal;
@@ -82,7 +81,7 @@ impl std::fmt::Display for HostBlockReason {
 }
 
 // 对位 codex 37eaae6eeb：主机名做 DNS 解析前的授权级别。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostAuthorization {
     RequireAllowlist,
     Approved,
@@ -152,10 +151,13 @@ fn blocked_request_violation_log_line(entry: &crate::BlockedRequest) -> String {
 
 #[derive(Clone)]
 pub struct ConfigState {
+    /// 保留目标 executor，确保 controller 上重建状态时仍按同一平台校验。
+    pub(crate) executor_os: crate::Platform,
     pub config: NetworkProxyConfig,
     // 对位 codex 529cd6b860：GlobSet 替换为 DomainPatternSet。
     pub allow_set: DomainPatternSet,
     pub deny_set: DomainPatternSet,
+    pub review_set: DomainPatternSet,
     pub constraints: NetworkProxyConstraints,
     pub blocked: VecDeque<crate::BlockedRequest>,
     pub blocked_total: u64,
@@ -258,6 +260,7 @@ pub struct NetworkProxyState {
     pub(crate) local_binding_policy: LocalBindingPolicy,
     // 对位 codex 39f4277087：执行宿主设置的私网 IP 上行代理旋钮（不随线上策略走）。
     pub(crate) proxy_private_ips_via_upstream: bool,
+    pub(crate) tcp_upstream_proxy: Option<crate::TcpUpstreamProxy>,
     // 对位 codex 39f4277087：启动 span 上下文与进程日志元数据只服务审计事件关联。
     pub(crate) launch_span_context: Option<SpanContext>,
     pub(crate) process_log_metadata: crate::NetworkProxyProcessLogMetadata,
@@ -290,6 +293,7 @@ impl Clone for NetworkProxyState {
             state: self.state.clone(),
             local_binding_policy: self.local_binding_policy,
             proxy_private_ips_via_upstream: self.proxy_private_ips_via_upstream,
+            tcp_upstream_proxy: self.tcp_upstream_proxy.clone(),
             launch_span_context: self.launch_span_context.clone(),
             process_log_metadata: self.process_log_metadata.clone(),
             reloader: self.reloader.clone(),
@@ -312,9 +316,24 @@ impl NetworkProxyState {
         self.proxy_private_ips_via_upstream = enabled;
     }
 
+    /// 要求不透明 SOCKS TCP 连接经过可信 HTTP CONNECT 端点。
+    pub fn set_tcp_upstream_proxy(&mut self, proxy: crate::TcpUpstreamProxy) {
+        self.tcp_upstream_proxy = Some(proxy);
+    }
+
+    /// 远端 DNS 答案无法在直接 socket 边界检查，只有无 IP 限制时才能托付上游。
+    pub(crate) async fn permits_remote_tcp_dns(&self) -> Result<bool> {
+        self.reload_if_needed().await?;
+        let guard = self.state.read().await;
+        Ok(self.local_binding_policy.resolve(&guard.config)
+            && !guard.deny_set.may_restrict_ip()
+            && !guard.review_set.may_restrict_ip())
+    }
+
     /// 为一次 executor 本地代理启动构建运行时状态。
     pub fn from_remote_launch_config(
         launch: crate::RemoteNetworkProxyLaunchConfig,
+        executor_os: crate::Platform,
     ) -> Result<Self> {
         let crate::RemoteNetworkProxyLaunchConfig {
             proxy,
@@ -328,7 +347,7 @@ impl NetworkProxyState {
             "executor-local network proxy launch requires an enabled proxy"
         );
         let config = proxy.into_network_proxy_config();
-        let state = build_config_state(config, NetworkProxyConstraints::default())?;
+        let state = build_config_state(config, NetworkProxyConstraints::default(), executor_os)?;
         Ok(Self {
             environment_id: environment_id.map(Into::into),
             execution_id: execution_id.map(Into::into),
@@ -390,6 +409,7 @@ impl NetworkProxyState {
             state: Arc::new(RwLock::new(state)),
             local_binding_policy,
             proxy_private_ips_via_upstream: false,
+            tcp_upstream_proxy: None,
             launch_span_context: None,
             process_log_metadata: crate::NetworkProxyProcessLogMetadata::default(),
             reloader,
@@ -495,6 +515,14 @@ impl NetworkProxyState {
         Ok(guard.config.clone())
     }
 
+    pub(crate) async fn current_cfg_with_executor_os(
+        &self,
+    ) -> Result<(NetworkProxyConfig, crate::Platform)> {
+        self.reload_if_needed().await?;
+        let guard = self.state.read().await;
+        Ok((guard.config.clone(), guard.executor_os))
+    }
+
     pub async fn current_patterns(&self) -> Result<(Vec<String>, Vec<String>)> {
         self.reload_if_needed().await?;
         let guard = self.state.read().await;
@@ -596,11 +624,12 @@ impl NetworkProxyState {
             Ok(host) => host,
             Err(_) => return Ok(HostBlockDecision::Blocked(HostBlockReason::NotAllowed)),
         };
-        let (deny_set, allow_set, allow_local_binding, allowed_domains) = {
+        let (deny_set, review_set, allow_set, allow_local_binding, allowed_domains) = {
             let guard = self.state.read().await;
             let allowed_domains = guard.config.allowed_domains();
             (
                 guard.deny_set.clone(),
+                guard.review_set.clone(),
                 guard.allow_set.clone(),
                 // 对位 codex 39f4277087：controller 显式 false 优先；省略按本 executor 的
                 // LocalBindingPolicy 归一；config 显式 false 即使 executor 放行也压住。
@@ -614,16 +643,19 @@ impl NetworkProxyState {
 
         let host_str = host.as_str();
 
-        // 决策顺序敏感：
-        //  1) 显式 deny 永远胜出
-        //  2) 本地/私网访问默认关闭（纵深防御）
-        //  3) 对位 codex 37eaae6eeb：DNS 解析需要 allowlist 命中或审批授权
-        if domains_match_host_or_unscoped(&deny_set, host_str) {
+        // 决策顺序敏感：显式 deny 优先；review 选择器先于普通 allow；
+        // DNS 解析必须已有 allowlist 命中或审批授权。
+        let numeric_host = crate::policy::numeric_host_address(host_str);
+        if domains_match_host_or_unscoped(&deny_set, host_str)
+            || numeric_host.is_some_and(|ip| deny_set.restricts_ip(ip))
+        {
             return Ok(HostBlockDecision::Blocked(HostBlockReason::Denied));
         }
 
         let is_authorized = authorization == HostAuthorization::Approved
-            || domains_match_host_or_unscoped(&allow_set, host_str);
+            || (!domains_match_host_or_unscoped(&review_set, host_str)
+                && !numeric_host.is_some_and(|ip| review_set.restricts_ip(ip))
+                && domains_match_host_or_unscoped(&allow_set, host_str));
         if !allow_local_binding {
             // 若意图是"禁止访问本地/内网"，就不能只依赖 `localhost` / `127.0.0.1`
             // 这类字符串检查。攻击者可用 DNS rebinding 或把主机名映射到私网 IP 的
@@ -632,18 +664,7 @@ impl NetworkProxyState {
             // 因此在放行前做尽力而为的 DNS + IP 分类检查：显式本地/loopback 字面量
             // 仅在被显式 allowlist 时放行；解析到本地/私网 IP 的主机名即使被
             // allowlist 也照样阻断。
-            let local_literal = {
-                let host_no_scope = unscoped_ip_literal(host_str).unwrap_or(host_str);
-                if is_loopback_host(&host) {
-                    true
-                } else if let Ok(ip) = host_no_scope.parse::<IpAddr>() {
-                    is_non_public_ip(ip)
-                } else {
-                    false
-                }
-            };
-
-            if local_literal {
+            if crate::policy::is_local_literal(host_str) {
                 if !is_explicit_local_allowlisted(&allowed_domains, &host) {
                     return Ok(HostBlockDecision::Blocked(HostBlockReason::NotAllowedLocal));
                 }
@@ -786,6 +807,31 @@ impl NetworkProxyState {
         Ok(guard.config.allow_upstream_proxy)
     }
 
+    /// 对真实拨号 IP 再验显式 deny 和 review，不能仅凭逻辑主机名的准入结果放行。
+    pub(crate) async fn resolved_target_blocked(
+        &self,
+        host: &str,
+        ip: IpAddr,
+        authorization: HostAuthorization,
+    ) -> Result<bool> {
+        self.reload_if_needed().await?;
+        let guard = self.state.read().await;
+        if guard.deny_set.restricts_ip(ip) {
+            return Ok(true);
+        }
+        if !guard.review_set.restricts_ip(ip) {
+            return Ok(false);
+        }
+        if authorization != HostAuthorization::Approved {
+            return Ok(true);
+        }
+        let host = Host::parse(host)?;
+        let host = host.as_str();
+        Ok(!domains_match_host_or_unscoped(&guard.review_set, host)
+            && crate::policy::numeric_host_address(host)
+                .is_none_or(|target| target.to_canonical() != ip.to_canonical()))
+    }
+
     pub async fn allow_local_binding(&self) -> Result<bool> {
         self.reload_if_needed().await?;
         let guard = self.state.read().await;
@@ -844,11 +890,12 @@ impl NetworkProxyState {
 
         loop {
             self.reload_if_needed().await?;
-            let (previous_cfg, constraints, blocked, blocked_total) = {
+            let (previous_cfg, constraints, executor_os, blocked, blocked_total) = {
                 let guard = self.state.read().await;
                 (
                     guard.config.clone(),
                     guard.constraints.clone(),
+                    guard.executor_os,
                     guard.blocked.clone(),
                     guard.blocked_total,
                 )
@@ -880,13 +927,17 @@ impl NetworkProxyState {
                 .map_err(NetworkProxyConstraintError::into_anyhow)
                 .with_context(|| format!("{constraint_field} constrained by managed config"))?;
 
-            let mut new_state = build_config_state(candidate.clone(), constraints.clone())
-                .with_context(|| format!("failed to compile updated network {list_name}"))?;
+            let mut new_state =
+                build_config_state(candidate.clone(), constraints.clone(), executor_os)
+                    .with_context(|| format!("failed to compile updated network {list_name}"))?;
             new_state.blocked = blocked;
             new_state.blocked_total = blocked_total;
 
             let mut guard = self.state.write().await;
-            if guard.constraints != constraints || guard.config != previous_cfg {
+            if guard.constraints != constraints
+                || guard.config != previous_cfg
+                || guard.executor_os != executor_os
+            {
                 drop(guard);
                 continue;
             }
@@ -1087,6 +1138,7 @@ pub(crate) fn network_proxy_state_for_policy(mut config: NetworkProxyConfig) -> 
     // 测试 helper 语义与 codex 一致：强制 enabled，让策略路径可被直接驱动。
     config.enabled = true;
     let state = ConfigState {
+        executor_os: crate::Platform::native(),
         // 对位 codex 529cd6b860：编译入口换成 DomainPatternSet 版本。
         allow_set: crate::policy::compile_allowlist(&config.allowed_domains().unwrap_or_default())
             .unwrap(),
@@ -1095,6 +1147,7 @@ pub(crate) fn network_proxy_state_for_policy(mut config: NetworkProxyConfig) -> 
         constraints: NetworkProxyConstraints::default(),
         deny_set: crate::policy::compile_denylist(&config.denied_domains().unwrap_or_default())
             .unwrap(),
+        review_set: crate::policy::compile_allowlist(&config.review_domains).unwrap(),
         config,
     };
 
@@ -1262,7 +1315,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints).unwrap(),
+            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -1289,7 +1342,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints).unwrap(),
+            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -1314,7 +1367,7 @@ mod tests {
             ..NetworkProxyConstraints::default()
         };
         let state = NetworkProxyState::with_reloader(
-            build_config_state(config, constraints).unwrap(),
+            build_config_state(config, constraints, crate::Platform::native()).unwrap(),
             Arc::new(NoopReloader),
         );
 
@@ -1985,7 +2038,14 @@ mod tests {
         let mut config = network_settings(&["*"], &[]);
         config.enabled = true;
 
-        assert!(build_config_state(config, NetworkProxyConstraints::default()).is_ok());
+        assert!(
+            build_config_state(
+                config,
+                NetworkProxyConstraints::default(),
+                crate::Platform::native()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1993,7 +2053,14 @@ mod tests {
         let mut config = network_settings(&["[*]"], &[]);
         config.enabled = true;
 
-        assert!(build_config_state(config, NetworkProxyConstraints::default()).is_ok());
+        assert!(
+            build_config_state(
+                config,
+                NetworkProxyConstraints::default(),
+                crate::Platform::native()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2001,7 +2068,14 @@ mod tests {
         let mut config = network_settings(&["example.com"], &["*"]);
         config.enabled = true;
 
-        assert!(build_config_state(config, NetworkProxyConstraints::default()).is_err());
+        assert!(
+            build_config_state(
+                config,
+                NetworkProxyConstraints::default(),
+                crate::Platform::native()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2009,7 +2083,14 @@ mod tests {
         let mut config = network_settings(&["example.com"], &["[*]"]);
         config.enabled = true;
 
-        assert!(build_config_state(config, NetworkProxyConstraints::default()).is_err());
+        assert!(
+            build_config_state(
+                config,
+                NetworkProxyConstraints::default(),
+                crate::Platform::native()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2034,7 +2115,12 @@ mod tests {
             },
         ] {
             assert!(
-                build_config_state(config, NetworkProxyConstraints::default()).is_err(),
+                build_config_state(
+                    config,
+                    NetworkProxyConstraints::default(),
+                    crate::Platform::native()
+                )
+                .is_err(),
                 "unsupported feature config should fail fast"
             );
         }

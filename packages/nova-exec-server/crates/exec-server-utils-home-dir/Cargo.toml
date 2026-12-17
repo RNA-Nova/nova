@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path"  }
 dirs = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

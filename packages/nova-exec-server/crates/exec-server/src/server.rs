@@ -1,4 +1,8 @@
 mod build_identity;
+// build_id / BUILD_COMMIT 对位上游公共 build-info：CI 与集成测试（安装布局
+// 场景）需要按同一算法构造期望 providerId。
+pub use build_identity::BUILD_COMMIT;
+pub use build_identity::build_id;
 mod file_system_handler;
 mod handler;
 mod process_handler;

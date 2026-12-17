@@ -1,3 +1,5 @@
+//! 对位 codex 3d86e43b07 `exec-server/src/noise_channel_tests.rs`（Noise 握手
+//! 与注册拒绝的线上语义回归）。
 use pretty_assertions::assert_eq;
 
 use super::InitiatorHandshake;
@@ -81,6 +83,40 @@ fn initiator_rejects_wrong_responder_key() {
     assert!(
         PendingResponderHandshake::read_request(&actual_responder, &prologue, &request).is_err()
     );
+}
+
+#[test]
+fn registry_rejection_must_be_authenticated() {
+    for tamper in [false, true] {
+        let initiator = NoiseChannelIdentity::generate().expect("initiator");
+        let responder = NoiseChannelIdentity::generate().expect("responder");
+        let prologue = noise_channel_prologue("env-1", "registration-1", "stream-1");
+        let (handshake, request) = InitiatorHandshake::start(
+            &initiator,
+            &responder.public_key(),
+            &prologue,
+            b"authorization",
+        )
+        .expect("request");
+        let pending = PendingResponderHandshake::read_request(&responder, &prologue, &request)
+            .expect("read request");
+        let mut response = pending.reject_registry_authentication().expect("rejection");
+        if tamper {
+            *response.last_mut().expect("encrypted payload") ^= 1;
+        }
+        let error = handshake
+            .finish(&response)
+            .err()
+            .expect("must not open transport");
+        if tamper {
+            assert!(matches!(error, NoiseChannelError::Handshake(_)));
+        } else {
+            assert!(matches!(
+                error,
+                NoiseChannelError::RegistryAuthenticationRejected
+            ));
+        }
+    }
 }
 
 #[test]

@@ -113,11 +113,15 @@ async fn should_skip_bwrap_tests() -> bool {
 }
 
 async fn managed_proxy_skip_reason() -> Option<String> {
+    managed_proxy_skip_reason_with_env(create_env_from_core_vars()).await
+}
+
+// 对位上游 managed_proxy.rs：拆出 _with_env 变体，managed_tcp 碎片按名调用。
+async fn managed_proxy_skip_reason_with_env(mut env: HashMap<String, String>) -> Option<String> {
     if should_skip_bwrap_tests().await {
         return Some("bubblewrap is unavailable in this environment".to_string());
     }
 
-    let mut env = create_env_from_core_vars();
     strip_proxy_env(&mut env);
     env.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:9".to_string());
 
@@ -165,32 +169,86 @@ fn linux_sandbox_command(
     allow_network_for_proxy: bool,
     env: HashMap<String, String>,
 ) -> Command {
+    linux_sandbox_command_with_options(
+        command,
+        permission_profile,
+        allow_network_for_proxy.then_some("{}"),
+        env,
+        &[],
+    )
+}
+
+fn linux_sandbox_command_with_options(
+    command: &[&str],
+    permission_profile: &PermissionProfile,
+    managed_network: Option<&str>,
+    env: HashMap<String, String>,
+    options: &[&str],
+) -> Command {
     let cwd = std::env::current_dir().expect("current directory should exist");
+    let mut cmd = linux_sandbox_launcher(&cwd, permission_profile, managed_network, env);
+    cmd.args(options).arg("--").args(command);
+    cmd
+}
+
+fn linux_sandbox_launcher(
+    cwd: &Path,
+    permission_profile: &PermissionProfile,
+    managed_network: Option<&str>,
+    env: HashMap<String, String>,
+) -> Command {
     let permission_profile_json =
         serde_json::to_string(permission_profile).expect("permission profile should serialize");
-
-    let mut args = vec![
-        "--sandbox-policy-cwd".to_string(),
-        cwd.to_string_lossy().to_string(),
-        "--permission-profile".to_string(),
-        permission_profile_json,
-    ];
-    if allow_network_for_proxy {
-        args.push("--managed-network".to_string());
-        args.push("{}".to_string());
-    }
-    args.push("--".to_string());
-    args.extend(command.iter().map(|entry| (*entry).to_string()));
-
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nova-linux-sandbox"));
-    cmd.args(args)
+    cmd.arg("--sandbox-policy-cwd")
+        .arg(cwd)
+        .arg("--permission-profile")
+        .arg(permission_profile_json)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(context) = managed_network {
+        cmd.args(["--managed-network", context]);
+    }
     cmd
+}
+
+#[tokio::test]
+async fn transparent_tcp_rejects_incompatible_options_and_untrusted_proxy_ports() {
+    let incompatible = "transparent TCP requires managed networking, bubblewrap, and procfs";
+    let untrusted = "outside the managed sandbox context";
+    let mut env = create_env_from_core_vars();
+    strip_proxy_env(&mut env);
+    env.insert("ALL_PROXY".into(), "socks5h://127.0.0.1:32101".into());
+    for (context, extra, reason) in [
+        (None, None, incompatible),
+        (Some("{}"), Some("--use-legacy-landlock"), incompatible),
+        (Some("{}"), Some("--inherit-pid-namespace"), untrusted),
+        (Some("{}"), Some("--no-proc"), incompatible),
+        (Some("{}"), None, untrusted),
+        (Some(r#"{"loopbackPorts":[32102]}"#), None, untrusted),
+    ] {
+        let mut options = vec!["--transparent-tcp"];
+        options.extend(extra);
+        let output = linux_sandbox_command_with_options(
+            &["true"],
+            &PermissionProfile::read_only(),
+            context,
+            env.clone(),
+            &options,
+        )
+        .output()
+        .await
+        .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -310,10 +368,15 @@ async fn namespace_reaper_collects_orphaned_descendants() {
     assert_eq!(output.stdout, b"orphan reaped\n");
 }
 
-// 对位 codex 39f4277087 `linux-sandbox/tests/suite/managed_proxy.rs`
+// 对位 codex 3d86e43b07 `linux-sandbox/tests/suite/managed_proxy.rs`
 // `proc_mount_denial_preserves_legacy_fallback_and_explicit_pid_inheritance`
+// 双变体：older bubblewrap（/newroot/proc）与 bubblewrap 0.12（/proc）。
+#[test_case::test_case("/newroot/proc"; "older bubblewrap")]
+#[test_case::test_case("/proc"; "bubblewrap 0.12")]
 #[tokio::test]
-async fn proc_mount_denial_preserves_legacy_fallback_and_explicit_pid_inheritance() {
+async fn proc_mount_denial_preserves_legacy_fallback_and_explicit_pid_inheritance(
+    destination: &str,
+) {
     if should_skip_bwrap_tests().await {
         eprintln!("skipping bwrap test: bubblewrap is unavailable");
         return;
@@ -334,7 +397,7 @@ async fn proc_mount_denial_preserves_legacy_fallback_and_explicit_pid_inheritanc
 for arg in "$@"; do
     [ "$arg" = "--" ] && break
     if [ "$arg" = "--proc" ]; then
-        printf '%s\n' "bwrap: Can't mount proc on /newroot/proc: Operation not permitted" >&2
+        printf '%s\n' "bwrap: Can't mount proc on $NOVA_TEST_PROC_DESTINATION: Operation not permitted" >&2
         exit 1
     fi
 done
@@ -391,6 +454,10 @@ printf 'legacy proc fallback\n'
         env.insert(
             "NOVA_TEST_REAL_BWRAP".to_string(),
             system_bwrap.display().to_string(),
+        );
+        env.insert(
+            "NOVA_TEST_PROC_DESTINATION".to_string(),
+            destination.to_string(),
         );
         env.insert(
             "NOVA_TEST_PID_NAMESPACE".to_string(),
@@ -456,7 +523,7 @@ printf 'legacy proc fallback\n'
 
 #[tokio::test]
 async fn unsupported_system_bwrap_falls_back_to_bundled_bwrap() {
-    if option_env!("NOVA_BWRAP_SHA256")
+    if option_env!("NOVA_EXEC_SERVER_BWRAP_SHA256")
         .is_some_and(|digest| digest.chars().any(|character| character != '0'))
     {
         eprintln!("skipping system bwrap fallback test: bundled binaries require a release digest");
@@ -1324,8 +1391,12 @@ for family in (socket.AF_NETLINK, getattr(socket, 'AF_VSOCK', 40)):
             if allow_path {
                 config.set_allow_unix_sockets(vec![socket_path.to_string_lossy().into_owned()]);
             }
-            let state = build_config_state(config, NetworkProxyConstraints::default())
-                .expect("valid managed network configuration");
+            let state = build_config_state(
+                config,
+                NetworkProxyConstraints::default(),
+                nova_exec_server_network_proxy::Platform::native(),
+            )
+            .expect("valid managed network configuration");
             let network = NetworkProxy::builder()
                 .state(Arc::new(NetworkProxyState::with_reloader(
                     state.clone(),
@@ -1370,3 +1441,11 @@ for family in (socket.AF_NETLINK, getattr(socket, 'AF_VSOCK', 40)):
         server.join().expect("Unix server should finish");
     }
 }
+
+// 对位上游 `linux-sandbox/tests/suite/managed_proxy.rs` 的 #[path] 子模块
+// 挂载（与 landlock_suite 同款）：碎片是独立子模块文件，`//!` 与
+// `use super::*` 天然合法；子目录避免被 cargo 自动发现为独立 test target。
+#[path = "managed_proxy_parts/managed_proxy_bridge_lifecycle_tests.rs"]
+mod bridge_lifecycle;
+#[path = "managed_proxy_parts/managed_tcp.rs"]
+mod managed_tcp;

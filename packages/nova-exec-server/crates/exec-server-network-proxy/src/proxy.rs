@@ -225,7 +225,7 @@ impl NetworkProxyBuilder {
         state
             .set_blocked_request_observer(self.blocked_request_observer.clone())
             .await;
-        let current_cfg = state.current_cfg().await?;
+        let (current_cfg, executor_os) = state.current_cfg_with_executor_os().await?;
         // 对位 codex 39f4277087 proxy.rs `build`：监听器地址与运行时设置都以
         // local-binding 归一后的配置为准。
         let current_cfg = state.local_binding_policy.resolved_config(&current_cfg);
@@ -240,7 +240,7 @@ impl NetworkProxyBuilder {
         let (requested_http_addr, requested_socks_addr, reserved_listeners) = if self
             .managed_by_nova
         {
-            let runtime = config::resolve_runtime(&current_cfg)?;
+            let runtime = config::resolve_runtime(&current_cfg, executor_os)?;
             #[cfg(target_os = "windows")]
             let shared_ingress_addrs = if self.managed_proxy_routing
                 == ManagedProxyRouting::SharedIngress
@@ -275,7 +275,7 @@ impl NetworkProxyBuilder {
                 )
             }
         } else {
-            let runtime = config::resolve_runtime(&current_cfg)?;
+            let runtime = config::resolve_runtime(&current_cfg, executor_os)?;
             (
                 self.http_addr.unwrap_or(runtime.http_addr),
                 self.socks_addr.unwrap_or(runtime.socks_addr),
@@ -439,6 +439,7 @@ pub(super) fn windows_managed_loopback_addr(addr: SocketAddr) -> SocketAddr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NetworkProxyRuntimeSettings {
+    transparent_tcp: bool,
     allow_local_binding: bool,
     allow_unix_sockets: Arc<[String]>,
     dangerously_allow_all_unix_sockets: bool,
@@ -447,6 +448,7 @@ struct NetworkProxyRuntimeSettings {
 impl NetworkProxyRuntimeSettings {
     fn from_config(config: &crate::NetworkProxyConfig) -> Self {
         Self {
+            transparent_tcp: config.transparent_tcp,
             allow_local_binding: config.allow_local_binding(),
             allow_unix_sockets: if cfg!(target_os = "windows") {
                 Arc::default()
@@ -581,7 +583,15 @@ pub const PROXY_URL_ENV_KEYS: &[&str] = &[
 
 pub const ALL_PROXY_ENV_KEYS: &[&str] = &["ALL_PROXY", "all_proxy"];
 pub const PROXY_ACTIVE_ENV_KEY: &str = "NOVA_EXEC_SERVER_NETWORK_PROXY_ACTIVE";
-pub const ALLOW_LOCAL_BINDING_ENV_KEY: &str = "NOVA_EXEC_SERVER_NETWORK_ALLOW_LOCAL_BINDING";
+// 对位 codex 0.172 proxy.rs：正典键为 CODEX_NETWORK_ALLOW_LOCAL_BINDING，
+// 品牌映射 NOVA_NETWORK_ALLOW_LOCAL_BINDING——windows-sandbox setup.rs 按此键
+// 读取，禁止另造 NOVA_EXEC_SERVER_ 前缀造成写读分裂（客户端可注入未剥离别名）。
+pub const ALLOW_LOCAL_BINDING_ENV_KEY: &str = "NOVA_NETWORK_ALLOW_LOCAL_BINDING";
+// Internal wire format shared with exec-server-windows-sandbox/src/setup.rs. The value is a
+// comma-separated, sorted list of non-zero loopback proxy ports used only when computing the
+// Windows offline sandbox setup marker.（对位 codex 0.172 同名键）
+#[cfg(target_os = "windows")]
+const WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY: &str = "NOVA_WINDOWS_SANDBOX_PROXY_PORTS";
 const ELECTRON_GET_USE_PROXY_ENV_KEY: &str = "ELECTRON_GET_USE_PROXY";
 const NODE_USE_ENV_PROXY_ENV_KEY: &str = "NODE_USE_ENV_PROXY";
 #[cfg(any(target_os = "macos", test))]
@@ -596,6 +606,8 @@ const GIT_SSH_COMMAND_ENV_KEY: &str = "GIT_SSH_COMMAND";
 pub const PROXY_ENV_KEYS: &[&str] = &[
     PROXY_ACTIVE_ENV_KEY,
     ALLOW_LOCAL_BINDING_ENV_KEY,
+    #[cfg(target_os = "windows")]
+    WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY,
     PROXY_ATTRIBUTION_TOKEN_ENV_KEY,
     ELECTRON_GET_USE_PROXY_ENV_KEY,
     NODE_USE_ENV_PROXY_ENV_KEY,
@@ -817,6 +829,32 @@ impl NetworkProxy {
         NetworkProxyBuilder::default()
     }
 
+    /// Starts a Nova-managed proxy from resolved policy. Keep the handle for as long as
+    /// clients need the proxy. A disabled policy returns the proxy and an inactive handle.
+    pub async fn start_managed(
+        state: NetworkProxyState,
+        routing: ManagedProxyRouting,
+        policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
+        blocked_request_observer: Option<Arc<dyn BlockedRequestObserver>>,
+    ) -> Result<(Self, NetworkProxyHandle)> {
+        let proxy = NetworkProxyBuilder {
+            state: Some(Arc::new(state)),
+            managed_by_nova: true,
+            managed_proxy_routing: routing,
+            policy_decider,
+            blocked_request_observer,
+            ..Default::default()
+        }
+        .build()
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to build network proxy: {err}"))?;
+        let handle = proxy
+            .run()
+            .await
+            .map_err(|err| anyhow::anyhow!("failed to run network proxy: {err}"))?;
+        Ok((proxy, handle))
+    }
+
     pub fn http_addr(&self) -> SocketAddr {
         self.http_addr
     }
@@ -1033,6 +1071,14 @@ impl NetworkProxy {
             env.remove(PROXY_ATTRIBUTION_TOKEN_ENV_KEY);
         }
         let expose_socks_port = self.socks_enabled;
+        // 对位 codex 0.172 prepare_for_addrs：Windows 共享 ingress 存在时，
+        // socks 端口也要经共享 ingress 的实际地址暴露给沙箱设置。
+        #[cfg(target_os = "windows")]
+        let expose_socks_port = expose_socks_port
+            || self
+                .windows_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.ingress.active_socks_addr().is_some());
         let mut loopback_ports = [
             Some(addrs.http_addr),
             expose_socks_port.then_some(addrs.socks_addr),
@@ -1044,9 +1090,26 @@ impl NetworkProxy {
         .collect::<Vec<_>>();
         loopback_ports.sort_unstable();
         loopback_ports.dedup();
+        // 对位 codex 0.172：Windows 共享 ingress 场景注入排序后的回环代理
+        // 端口清单（setup.rs 计算 offline sandbox marker 用）；否则显式移除，
+        // 保证请求环境里的同名注入不会存活成授权事实。
+        #[cfg(target_os = "windows")]
+        if self.windows_runtime.is_some() {
+            env.insert(
+                WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY.to_string(),
+                loopback_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        } else {
+            env.remove(WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY);
+        }
         crate::PreparedManagedNetwork {
             env,
             sandbox_context: crate::ManagedNetworkSandboxContext {
+                transparent_tcp: runtime_settings.transparent_tcp,
                 loopback_ports,
                 allow_local_binding: runtime_settings.allow_local_binding,
                 // runtime_settings 构造时已按平台门禁（Windows 清空/unix 放行），
@@ -1324,6 +1387,7 @@ impl NetworkProxy {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(route.clone());
             return Ok(NetworkProxyHandle::windows_shared(
+                self.clone(),
                 route,
                 runtime.active_route.clone(),
                 Arc::clone(&self.environment_proxies),
@@ -1404,6 +1468,7 @@ impl NetworkProxy {
 
         Ok(NetworkProxyHandle {
             runtime: Some(ProxyRuntime::Listeners(listeners)),
+            proxy: Some(self.clone()),
             environment_proxies: Some(Arc::clone(&self.environment_proxies)),
             #[cfg(target_os = "windows")]
             windows_active_route: None,
@@ -1413,6 +1478,7 @@ impl NetworkProxy {
 
 pub struct NetworkProxyHandle {
     runtime: Option<ProxyRuntime>,
+    proxy: Option<NetworkProxy>,
     environment_proxies: Option<Arc<Mutex<HashMap<String, EnvironmentProxy>>>>,
     #[cfg(target_os = "windows")]
     windows_active_route: Option<Arc<Mutex<Option<Arc<WindowsProxyRoute>>>>>,
@@ -1422,6 +1488,7 @@ impl NetworkProxyHandle {
     fn noop() -> Self {
         Self {
             runtime: None,
+            proxy: None,
             environment_proxies: None,
             #[cfg(target_os = "windows")]
             windows_active_route: None,
@@ -1430,15 +1497,22 @@ impl NetworkProxyHandle {
 
     #[cfg(target_os = "windows")]
     fn windows_shared(
+        proxy: NetworkProxy,
         route: Arc<WindowsProxyRoute>,
         active_route: Arc<Mutex<Option<Arc<WindowsProxyRoute>>>>,
         environment_proxies: Arc<Mutex<HashMap<String, EnvironmentProxy>>>,
     ) -> Self {
         Self {
             runtime: Some(ProxyRuntime::SharedIngress { route }),
+            proxy: Some(proxy),
             environment_proxies: Some(environment_proxies),
             windows_active_route: Some(active_route),
         }
+    }
+
+    /// Returns the running proxy. Disabled proxy handles return `None`.
+    pub fn proxy(&self) -> Option<&NetworkProxy> {
+        self.proxy.as_ref()
     }
 
     pub async fn wait(mut self) -> Result<()> {
@@ -1585,7 +1659,11 @@ mod tests {
                 "127.0.0.1:8081".parse::<SocketAddr>()?,
             )
         );
-        let replacement = crate::state::build_config_state(config.clone(), Default::default())?;
+        let replacement = crate::state::build_config_state(
+            config.clone(),
+            Default::default(),
+            crate::Platform::native(),
+        )?;
         proxy.replace_config_state(replacement).await?;
         assert_eq!(
             proxy.allow_unix_sockets().as_slice(),
@@ -1907,6 +1985,7 @@ mod tests {
             enabled: true,
             mode: NetworkMode::Proxy,
             enable_socks5: true,
+            transparent_tcp: true,
             proxy_url: Some("http://127.0.0.1:44129".to_string()),
             socks_url: Some("http://127.0.0.1:49082".to_string()),
             allow_local_binding: Some(true),
@@ -1921,13 +2000,18 @@ mod tests {
 
         for allow_all in [false, true] {
             config.dangerously_allow_all_unix_sockets = Some(allow_all);
-            let replacement = crate::state::build_config_state(config.clone(), Default::default())?;
+            let replacement = crate::state::build_config_state(
+                config.clone(),
+                Default::default(),
+                crate::Platform::native(),
+            )?;
             proxy.replace_config_state(replacement).await?;
             let prepared = proxy
                 .prepare_for_optional_environment(HashMap::new(), /*environment_id*/ None)?;
             assert_eq!(
                 prepared.sandbox_context,
                 crate::ManagedNetworkSandboxContext {
+                    transparent_tcp: true,
                     loopback_ports: vec![44129, 49082],
                     allow_local_binding: true,
                     allow_unix_sockets: vec!["/tmp/allowed.sock".to_string()],
@@ -1955,6 +2039,7 @@ mod tests {
         let config_state = crate::state::build_config_state(
             config,
             crate::state::NetworkProxyConstraints::default(),
+            crate::Platform::native(),
         )?;
         let state = Arc::new(NetworkProxyState::with_reloader(
             config_state.clone(),
@@ -2358,6 +2443,7 @@ mod tests {
             });
             let handle = NetworkProxyHandle {
                 runtime: Some(ProxyRuntime::Listeners(listeners)),
+                proxy: None,
                 environment_proxies: Some(Arc::new(Mutex::new(HashMap::new()))),
                 #[cfg(target_os = "windows")]
                 windows_active_route: None,

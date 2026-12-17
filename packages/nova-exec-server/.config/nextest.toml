@@ -31,6 +31,12 @@ max-threads = 1
 [test-groups.windows_process_heavy]
 max-threads = 2
 
+# macOS 的 route-aware 客户端首次构造会读取系统 TLS 根证书。nextest 每用例
+# 独立进程，全量并发时钥匙串冷启动相互挤压，单跑亚秒级、全量可超过 10s。
+# 串行化这些回环传输用例；不断言放宽、不影响其他用例的并行度。
+[test-groups.macos_loopback_transport]
+max-threads = 1
+
 [[profile.default.overrides]]
 # 这些用例共享 runner 的提升沙箱账户（并发 setup 会在他方 setup 与 logon 之间
 # 轮换账户密码）。入组单线程排队（超时计时也因此推迟）；跨进程仍由

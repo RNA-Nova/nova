@@ -2,6 +2,7 @@
 //! Owner impersonation, directory pins, and registration-aware cleanup order are preserved.
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -24,6 +25,7 @@ pub(super) fn clean_up(
     prepared: &PreparedWindowsSandboxCleanup,
     runtime: Option<&InstallationRecord>,
     uninstalling: &AtomicBool,
+    preinstalled: bool,
 ) -> Result<()> {
     crate::service::log_information(
         crate::service::EVENT_CLEANUP_STARTED,
@@ -33,7 +35,10 @@ pub(super) fn clean_up(
     // Remove exact grants from the locked cleanup record before native account deletion.
     if let Some(record) = runtime {
         log_cleanup("removing registered runtime metadata");
-        crate::registered_runtime::remove_metadata(installation.user_token.0, record)?;
+        crate::registered_runtime::remove_metadata(
+            installation.user_token.as_raw_handle(),
+            record,
+        )?;
     }
     log_cleanup("removing native sandbox resources");
     let mut prune_sandbox_home = false;
@@ -55,7 +60,7 @@ pub(super) fn clean_up(
             return Ok(());
         };
         // The marker is user-writable. It must never authorize deletion as LocalSystem.
-        with_owner_impersonation(installation.user_token.0, || {
+        with_owner_impersonation(installation.user_token.as_raw_handle(), || {
             let mut errors = Vec::new();
             let mut record_result = |operation: &str, result: io::Result<()>| match result {
                 Ok(()) => log_cleanup(&format!("{operation}: completed")),
@@ -69,21 +74,23 @@ pub(super) fn clean_up(
                 }
             };
             if let Some(home) = &sandbox_home {
-                if desktop.created_sandbox_home {
+                if desktop.created_sandbox_home
+                    && crate::uninstall_policy::clean_uninstall_enabled(home, preinstalled)
+                {
                     // Release the home itself so it can be deleted; keep its ancestors pinned.
                     if installation.directory_guard.take().is_some() {
                         installation.directory_handles.pop();
                     }
                     record_result(
-                        "remove desktop-created nova home",
+                        "remove desktop-created executor home",
                         std::fs::remove_dir_all(home),
                     );
                 } else {
                     prune_sandbox_home = true;
-                    log_cleanup("skipping recursive nova home removal: existing CLI home");
-                    // Preserve CLI data without leaving inherited permissions for the deleted group.
+                    log_cleanup("preserving executor home");
+                    // Retained data must not keep permissions for the deleted sandbox group.
                     record_result(
-                        "remove nova home sandbox permissions",
+                        "remove executor home sandbox permissions",
                         resolve_sid("NovaSandboxUsers")
                             .and_then(|mut sid| unsafe {
                                 revoke_ace(home, sid.as_mut_ptr().cast())
@@ -92,66 +99,37 @@ pub(super) fn clean_up(
                     );
                 }
             } else {
-                log_cleanup("skipping nova home: no pinned home");
+                log_cleanup("skipping executor home: no pinned home");
             }
-            // 运行时缓存有两个候选根（对位 setup_runtime_bin.rs 的 runtime_paths）：
-            // 托管主运行时在 profile\.cache\nova-exec-server-runtimes，其余运行时根在
-            // LocalAppData\Nova\ExecServer\runtimes（LocalAppData 由 profile 推导，
-            // 与安装侧的 USERPROFILE 回退一致）。缓存可能在 provisioning 之后创建，
-            // 仅在清理时按需 pin。
-            let local_runtime_root = desktop.cache_home.parent().map(|profile| {
-                profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Nova")
-                    .join("ExecServer")
-            });
-            if local_runtime_root.is_none() {
-                log_cleanup("skipping local runtime cache: cache home has no profile parent");
-            }
-            let mut runtime_roots = vec![(
-                desktop.cache_home.as_path(),
-                "nova-exec-server-runtimes",
-                "cache home",
-            )];
-            if let Some(root) = local_runtime_root.as_deref() {
-                runtime_roots.push((root, "runtimes", "runtime root"));
-            }
-            // pin 失败留到循环结束后合并：循环内直写 errors 会与 record_result
-            // 的 &mut 借用冲突（E0499）。
-            let mut pin_errors = Vec::new();
-            for (root, leaf, target) in runtime_roots {
-                if !root.is_dir() {
-                    log_cleanup(&format!(
-                        "skipping runtime cache {}: no accessible directory",
-                        root.display()
-                    ));
-                    continue;
-                }
-                let mut cache_directory_handles = Vec::new();
-                match crate::ipc::pin_existing_ancestors(root, &mut cache_directory_handles) {
+            // The cache may have been created after provisioning. Pin it only for cleanup.
+            let mut cache_directory_handles = Vec::new();
+            if desktop.cache_home.is_dir() {
+                match crate::ipc::pin_existing_ancestors(
+                    &desktop.cache_home,
+                    &mut cache_directory_handles,
+                ) {
                     Ok(()) => {
                         record_result(
-                            "remove nova runtime cache",
-                            std::fs::remove_dir_all(root.join(leaf)),
+                            "remove executor runtime cache",
+                            std::fs::remove_dir_all(
+                                desktop.cache_home.join("nova-exec-server-runtimes"),
+                            ),
                         );
                         // Release only the cache root; its ancestors must remain pinned.
                         cache_directory_handles.pop();
-                        remove_empty_directory(root, target);
+                        remove_empty_directory(&desktop.cache_home, "cache home");
                     }
                     Err(error) => {
                         log_error(
                             EVENT_CLEANUP_DETAIL,
-                            &format!(
-                                "skipping runtime cache {}: could not pin cache root, {error:#}",
-                                root.display()
-                            ),
+                            &format!("skipping runtime cache: could not pin cache home, {error:#}"),
                         );
-                        pin_errors.push(error.to_string());
+                        errors.push(error.to_string());
                     }
                 }
+            } else {
+                log_cleanup("skipping cache home: no accessible directory");
             }
-            errors.extend(pin_errors);
             ensure!(
                 errors.is_empty(),
                 "remove desktop directories: {}",
@@ -164,16 +142,18 @@ pub(super) fn clean_up(
     if prune_sandbox_home && let Some(home) = &sandbox_home {
         // Keep the home pinned through native retries. Empty-root pruning is best effort
         // so a failure cannot restart native cleanup through an unpinned home.
-        if let Err(error) = with_owner_impersonation(installation.user_token.0, || {
-            if installation.directory_guard.take().is_some() {
-                installation.directory_handles.pop();
-            }
-            remove_empty_directory(home, "nova home");
-            Ok(())
-        }) {
+        if let Err(error) =
+            with_owner_impersonation(installation.user_token.as_raw_handle(), || {
+                if installation.directory_guard.take().is_some() {
+                    installation.directory_handles.pop();
+                }
+                remove_empty_directory(home, "executor home");
+                Ok(())
+            })
+        {
             log_error(
                 EVENT_CLEANUP_DETAIL,
-                &format!("remove empty nova home: failed, {error:#}"),
+                &format!("remove empty executor home: failed, {error:#}"),
             );
         }
     }

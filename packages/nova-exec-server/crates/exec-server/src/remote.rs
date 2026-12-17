@@ -8,6 +8,7 @@ use futures::FutureExt;
 use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
+use http::Method;
 use http::StatusCode;
 use nova_exec_server_http_client::ClientRouteClass;
 use nova_exec_server_http_client::HttpClientFactory;
@@ -58,6 +59,7 @@ use direct::run_direct_environment;
 const ERROR_BODY_PREVIEW_BYTES: usize = 4096;
 const NOISE_RELAY_SECURITY_PROFILE: &str = "noise_hybrid_ik_v1";
 
+mod auth;
 #[path = "remote/connection_diagnostics.rs"]
 mod connection_diagnostics;
 mod reconnect_backoff;
@@ -163,22 +165,9 @@ impl EnvironmentRegistryClient {
             security_profile: NOISE_RELAY_SECURITY_PROFILE.to_string(),
             executor_public_key: executor_public_key.clone(),
         };
-        let response = timeout_at(deadline, async {
-            self.http
-                .post(url)
-                .headers(self.resolve_auth_headers().await?)
-                .headers(current_trace_context_headers())
-                .json(&body)
-                .send()
-                .await
-                .map_err(ExecServerError::EnvironmentRegistryRequest)
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(ExecServerError::EnvironmentRegistryRequest(
-                nova_exec_server_http_client::RouteAwareRequestError::Timeout,
-            ))
-        })?;
+        let request =
+            nova_exec_server_http_client::Request::new(Method::POST, url).with_json(&body);
+        let (response, _) = self.send_authenticated(request, Some(deadline)).await?;
         let status = response.status();
         // Read diagnostics within the same attempt budget, preserving a known error status.
         let response: EnvironmentRegistryRegistrationResponse =
@@ -242,17 +231,19 @@ impl EnvironmentRegistryClient {
             &format!("/cloud/environment/{environment_id}/connect"),
         );
         let body = EnvironmentRegistryConnectRequest { harness_public_key };
-        let response = self
-            .http
-            .post(url)
-            .headers(self.resolve_auth_headers().await?)
-            .headers(current_trace_context_headers())
-            .json(&body)
-            .timeout(self.connect_timeout)
-            .send()
-            .await?;
+        let request =
+            nova_exec_server_http_client::Request::new(Method::POST, url).with_json(&body);
         let response: EnvironmentRegistryConnectResponse =
-            self.parse_json_response(response).await?;
+            timeout_at(tokio::time::Instant::now() + self.connect_timeout, async {
+                let (response, _) = self.send_authenticated(request, None).await?;
+                self.parse_json_response(response).await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ExecServerError::EnvironmentRegistryRequest(
+                    nova_exec_server_http_client::RouteAwareRequestError::Timeout,
+                ))
+            })?;
         if response.environment_id != environment_id {
             return Err(ExecServerError::Protocol(
                 "environment registry returned a different environment id".to_string(),
@@ -273,23 +264,13 @@ impl EnvironmentRegistryClient {
             ));
         }
         Ok(NoiseRendezvousConnectBundle {
+            http_headers: HeaderMap::new(),
             websocket_url: response.url,
             environment_id: response.environment_id,
             executor_registration_id: response.executor_registration_id,
             executor_public_key: response.executor_public_key,
             harness_key_authorization: response.harness_key_authorization,
         })
-    }
-
-    async fn resolve_auth_headers(&self) -> Result<HeaderMap, ExecServerError> {
-        self.auth_provider
-            .resolve_auth_headers()
-            .await
-            .map_err(|error| {
-                ExecServerError::EnvironmentRegistryAuth(format!(
-                    "failed to resolve environment registry authentication: {error}"
-                ))
-            })
     }
 
     async fn parse_json_response<R>(&self, response: HttpResponse) -> Result<R, ExecServerError>
@@ -339,6 +320,7 @@ impl HarnessKeyValidator for RegistryHarnessKeyValidator {
         &self,
         harness_public_key: &NoiseChannelPublicKey,
         authorization: &str,
+        stream_id: Option<uuid::Uuid>,
     ) -> Result<(), ExecServerError> {
         let environment_id = &self.environment_id;
         let url = endpoint_url(
@@ -350,24 +332,28 @@ impl HarnessKeyValidator for RegistryHarnessKeyValidator {
             harness_public_key: harness_public_key.clone(),
             harness_key_authorization: authorization.to_string(),
         };
-        let response = self
-            .client
-            .http
-            .post(url)
-            .headers(self.client.resolve_auth_headers().await?)
-            .headers(current_trace_context_headers())
-            .json(&body)
-            .send()
-            .await?;
+        let mut request =
+            nova_exec_server_http_client::Request::new(Method::POST, url).with_json(&body);
+        if let Some(stream_id) = stream_id {
+            request.headers.insert(
+                "x-nova-noise-stream-id",
+                HeaderValue::from_str(&stream_id.to_string()).map_err(|error| {
+                    ExecServerError::Protocol(format!("invalid Noise stream ID header: {error}"))
+                })?,
+            );
+        }
+        let (response, _) = self.client.send_authenticated(request, None).await?;
         let status = response.status();
         if !status.is_success() {
             // The request contains the short-lived authorization. Do not include
             // a response body that might echo it in logs or error chains.
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Err(ExecServerError::EnvironmentRegistryAuth(format!(
-                    "environment registry harness key validation authentication failed ({status})"
-                )));
-            }
+            // Preserve the trusted HTTP status: a 401 rejects this executor's
+            // credentials; a 403 can reject a stale harness registration/grant.
+            // （对位 codex 0.172 remote.rs validate_harness_key：非成功状态一律
+            // 保留 status 走 EnvironmentRegistryHttp——relay 层据 status==401
+            // 做带内认证拒绝（REGISTRY_AUTH_REJECTED），让 harness 停止重试；
+            // 若在此折叠成 EnvironmentRegistryAuth，status 丢失，relay 退化为
+            // 普通 stream reset，客户端会无限重试直到恢复超时。）
             return Err(ExecServerError::EnvironmentRegistryHttp {
                 status,
                 code: None,
@@ -746,6 +732,7 @@ async fn run_remote_environment_connections<H: NoiseStreamHandler>(
                         environment_id: config.environment_id.clone(),
                         executor_registration_id,
                     },
+                    /*admission*/ None,
                 )
                 .await;
                 backoff.connection_closed(connected_at.elapsed());
@@ -887,6 +874,32 @@ fn normalize_base_url(base_url: String) -> Result<String, ExecServerError> {
         ));
     }
     Ok(trimmed)
+}
+
+/// 对位上游 executor_credentials_require_https_or_loopback：Registry 凭据的
+/// 传输安全门——非回环主机的 http:// 一律拒绝（token 会明文代发），回环
+/// （localhost/127.0.0.1/[::1]）与 HTTPS 放行。
+/// 调用点归 CLI resolve_run_mode（生产 remote 模式入口）：测试直接构造
+/// Registry 客户端的 fixture URL（registry.example 占位）不经过此门。
+pub fn require_registry_credentials_secure_transport(
+    base_url: &str,
+) -> Result<(), ExecServerError> {
+    let Some(rest) = base_url.strip_prefix("http://") else {
+        return Ok(()); // https/wss 或其他 scheme 不在本门控面
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    let is_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.");
+    if is_loopback {
+        return Ok(());
+    }
+    Err(ExecServerError::EnvironmentRegistryConfig(format!(
+        "registry credentials require HTTPS or a loopback registry URL (got {base_url})"
+    )))
 }
 
 fn endpoint_url(base_url: &str, path: &str) -> String {
@@ -1357,3 +1370,29 @@ mod tests {
 #[cfg(test)]
 #[path = "remote/noise_tests.rs"]
 mod noise_tests;
+
+#[cfg(test)]
+mod secure_transport_tests {
+    use super::require_registry_credentials_secure_transport;
+
+    // 对位上游 executor_credentials_require_https_or_loopback 的判定矩阵。
+    #[test]
+    fn registry_credentials_require_https_or_loopback() {
+        for (url, allowed) in [
+            ("https://registry.example", true),
+            ("http://localhost:8080", true),
+            ("http://127.0.0.1:8080", true),
+            ("http://127.0.0.1:8080/", true),
+            ("http://[::1]:8080", true),
+            ("http://registry.example", false),
+            ("http://localhost.example", false),
+            ("http://10.0.0.2:8080", false),
+        ] {
+            assert_eq!(
+                require_registry_credentials_secure_transport(url).is_ok(),
+                allowed,
+                "{url}"
+            );
+        }
+    }
+}

@@ -34,7 +34,7 @@ executor 本体不感知 SSH，Nova 也不再提供自动供给与隧道编排�
 
 ```
 --listen <URL>                     传输端点：ws://IP:PORT（默认 ws://127.0.0.1:0 临时端口）或 stdio
---concurrent-requests <COUNT>      单连接并发请求数 [默认 1 = 串行模式（与 codex 对齐）；≥2 并发]
+--concurrent-requests <COUNT>      单连接并发请求数（默认 32；传 1 = 串行模式，与当前 codex 对齐）
 --exit-on-stdin-close              父死子随：WS 托管 spawn 时父进程 stdin 管道
                                    关闭即退出（stdio 形态下 EOF 本就结束服务）
 --executor-self-exe <PATH>         executor 可执行文件路径（隐藏 helper 模式用）
@@ -114,9 +114,51 @@ pixi run -e dev python -m scripts.build_package --target aarch64-apple-darwin
 ```
 
 生成 `target/packages/nova-exec-node-<version>-<target>/` 及对应压缩包：主程序、
-平台沙箱 helpers、`nova-path/rg|fd` 和 `nova-package.json`。安装包启动时由
+平台沙箱 helpers、`nova-path/rg|fd` 和 `nova-package.json`。Windows 包还自带
+`install/` 安装、卸载与隐藏启动脚本，无需另取仓库文件。安装包启动时由
 `install_context.rs` 校验布局并上报 `prependPathDirs`；开发构建没有 manifest 时
 该列表保持为空。打包脚本单测位于 `scripts/tests/`，全程使用临时文件，不触网。
+
+Windows 解压后在包根执行（首次安装必须提供 enrollment；幂等更新可省略
+`-Enrollment` 与 `-CaCertificate`，复用状态目录中的文件）：
+
+```powershell
+& .\install\nova-exec-install.ps1 -PackageDir . `
+  -EnvironmentId machine-a -Remote https://relay.example.com `
+  -Enrollment C:\path\enrollment.json -CaCertificate C:\path\ca.crt
+& .\install\nova-exec-uninstall.ps1  # 加 -RemoveState 同时清除节点凭据与日志
+```
+
+安装器注册唯一的 `NovaExecAgent` 登录任务，经隐藏 VBS 在交互会话启动 agent，
+检查进程存活及 Session 0 误入，不区分 interactive/headless 两种产品模式。
+
+### 正式签名制品
+
+先用 `scripts.build_package --no-archive` 生成 staging 目录，再调用
+`scripts.sign_package`：它在签名后重算 `SHA256SUMS`、校验布局并重建归档。
+三种平台均只接受正式信任链，不提供自签回退：
+
+- Windows：`--windows-dlib` + `--windows-metadata` 使用 Azure Trusted Signing，
+  并逐个执行 `signtool verify /pa`；
+- macOS：`--macos-identity` + `--macos-notary-profile` 使用 Developer ID、
+  hardened runtime、timestamp 和 `notarytool --wait`；
+- Linux：使用 Sigstore Cosign keyless OIDC，输出 `<归档>.sigstore.json`。
+
+`.github/workflows/exec-release.yml` 是手动触发入口，生成三平台签名 artifacts；
+所需的 Azure、Apple 证书与 App Store Connect 凭据均从 GitHub secrets/vars 读取，
+缺失即失败，不上传未签名包。日常 CI 的 `exec-package-py` 只跑本地 smoke tests。
+
+### Windows MSIX 包
+
+`scripts.build_msix_package` 生成 `app/resources`（主程序、沙箱服务、command runner、
+setup helper）、`app/nova-resources`（独立安装布局 helpers）和 `app/nova-path`
+（rg/fd）的 staging 目录，`scripts.sign_msix_package` 再用同一套 Azure Trusted
+Signing 配置完成签名与 `/pa` 验证。`NOVA_MSIX_PUBLISHER` 必须与正式签名证书的
+发布者 DN 一致。开发测试可显式使用短期开发证书，但不得冒充正式发布签名。
+
+Registered Core 的 MSIX 包可附带 `--registered-test-bin`，内含原生测试程序及其执行
+别名。真机验证已覆盖生产进程、上游 `registered_non_tty_cmd_forwards_env_output_and_exit`
+原生用例、注册过期回归及普通 elevated/ConPTY 路径。
 
 ### 集成测试基建（fork 自 codex exec-server）
 
@@ -163,8 +205,9 @@ crates/
    `initialize` 响应新增 `protocolVersion`（major/minor 协商）。
 4. **http/request 凭据保护**：`valueEnvVar` 头代发有敏感环境变量保护名单
    （执行端 token/供应商 key/云凭据点名即 -32602 拒绝）。
-5. **并发默认值**：`--concurrent-requests` 默认保持 1（Inline 串行，与 codex 对齐，
-   结构上消灭跨请求竞态）；显式调到 ≥2 才并发，仅建议"慢 handler + 并行调用"场景。
+5. **并发默认值**：`--concurrent-requests` 默认 32（与当前 codex 对齐）；显式传 1
+   回到 Inline 串行。并发模式下，同一连接的文件系统变更按到达顺序执行，同一进程的
+   stdin 写入也按到达顺序执行；读取、关闭及不同进程的写入仍可并行。
 
 ## License
 

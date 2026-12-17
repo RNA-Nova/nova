@@ -35,6 +35,9 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 // 这组用例共享进程级系统代理路由缓存与测试环境，默认并行会相互抢路由，必须串行。
+// 首次 HTTP 客户端冷启动可能超过上游的 5s 预算，30s 仅用于防止悬挂。
+const HTTP_REQUEST_TEST_TIMEOUT_MS: u64 = 30_000;
+const HTTP_REQUEST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// HTTP request captured by the ad-hoc TCP server in these integration tests.
 #[derive(Debug)]
@@ -92,7 +95,7 @@ async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> 
                     },
                 ],
                 body: Some(b"request-body".to_vec().into()),
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "buffered-request".to_string(),
                 stream_response: false,
@@ -165,7 +168,7 @@ async fn exec_server_http_request_omits_url_fragment() -> anyhow::Result<()> {
                 url,
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "fragment-request".to_string(),
                 stream_response: false,
@@ -221,7 +224,7 @@ async fn exec_server_http_request_uses_configured_system_proxy() -> anyhow::Resu
                 url: request_url.to_string(),
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "system-proxy-request".to_string(),
                 stream_response: false,
@@ -281,7 +284,7 @@ async fn exec_server_http_request_normalizes_unicode_hostname() -> anyhow::Resul
                 url: request_url.to_string(),
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "unicode-hostname-request".to_string(),
                 stream_response: false,
@@ -330,7 +333,7 @@ async fn exec_server_http_request_can_stop_at_redirects() -> anyhow::Result<()> 
                 url: format!("{base_url}/redirect"),
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Stop,
                 request_id: "redirect-request".to_string(),
                 stream_response: false,
@@ -386,7 +389,7 @@ async fn exec_server_http_request_can_follow_redirects() -> anyhow::Result<()> {
                 url: format!("{base_url}/redirect"),
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "follow-redirect-request".to_string(),
                 stream_response: false,
@@ -457,7 +460,7 @@ async fn exec_server_http_request_streams_response_body_notifications() -> anyho
                     value_env_var: None,
                 }],
                 body: None,
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "stream-1".to_string(),
                 stream_response: true,
@@ -742,7 +745,7 @@ async fn wait_for_error_response(
 
 /// Accepts one HTTP/1.1 request and captures its wire-visible fields.
 async fn accept_http_request(listener: &TcpListener) -> anyhow::Result<CapturedHttpRequest> {
-    let (stream, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+    let (stream, _) = timeout(HTTP_REQUEST_ACCEPT_TIMEOUT, listener.accept()).await??;
     let mut reader = BufReader::new(stream);
 
     let mut request_line = String::new();
@@ -942,7 +945,7 @@ async fn exec_server_http_request_rejects_protected_environment_headers() -> any
                         value_env_var: Some(env_var.to_string()),
                     }],
                     body: None,
-                    timeout_ms: Some(5_000),
+                    timeout_ms: Some(HTTP_REQUEST_TEST_TIMEOUT_MS),
                     redirect_policy: HttpRedirectPolicy::Follow,
                     request_id: format!("protected-header-request-{index}"),
                     stream_response: false,

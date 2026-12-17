@@ -1,0 +1,21 @@
+[package]
+name = "nova-exec-server-install-context"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nova_exec_server_install_context"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path" }
+nova-exec-server-utils-home-dir = { path = "../exec-server-utils-home-dir" }
+semver = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

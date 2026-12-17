@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
@@ -42,7 +43,6 @@ use crate::client_api::StdioExecServerConnectArgs;
 use crate::client_transport::ExecServerReconnectStrategy;
 use crate::connection::JsonRpcConnection;
 use crate::environment::EnvironmentConnectionState;
-use crate::environment::EnvironmentObservedStatus;
 use crate::process::ExecProcessEvent;
 use crate::process::ExecProcessEventLog;
 use crate::process::ExecProcessEventReceiver;
@@ -71,6 +71,7 @@ use crate::protocol::FS_CANONICALIZE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
 use crate::protocol::FS_COPY_METHOD;
 use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_GET_METADATA_BATCH_METHOD;
 use crate::protocol::FS_GET_METADATA_METHOD;
 use crate::protocol::FS_OPEN_METHOD;
 use crate::protocol::FS_READ_BLOCK_METHOD;
@@ -88,8 +89,11 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
+use crate::protocol::FsOpenMode;
 use crate::protocol::FsOpenParams;
 use crate::protocol::FsOpenResponse;
 use crate::protocol::FsReadBlockParams;
@@ -122,12 +126,11 @@ use crate::protocol::SignalParams;
 use crate::protocol::SignalResponse;
 use crate::protocol::TerminateParams;
 use crate::protocol::TerminateResponse;
-// 对位 codex 841b5490b2：fs 发送侧统一经 Wire* 形状上线（policyContext 唯一
-// 承载策略目录）。
 use crate::protocol::WireExecParams;
 use crate::protocol::WireFsCanonicalizeParams;
 use crate::protocol::WireFsCopyParams;
 use crate::protocol::WireFsCreateDirectoryParams;
+use crate::protocol::WireFsGetMetadataBatchParams;
 use crate::protocol::WireFsGetMetadataParams;
 use crate::protocol::WireFsOpenParams;
 use crate::protocol::WireFsReadDirectoryParams;
@@ -142,16 +145,24 @@ use crate::rpc::RpcClient;
 use crate::rpc_server_requests::MAX_IN_FLIGHT_SERVER_CALLS;
 use nova_exec_server_http_client::HttpClientFactory;
 
+#[path = "client/accepted.rs"]
 pub(crate) mod accepted;
 pub(crate) mod http_client;
 mod network_policy_audit;
+#[cfg(test)]
+#[path = "../tests/unit/client_provisioning_tests.rs"]
+mod provisioning_tests;
 #[path = "client_recovery.rs"]
 mod recovery;
 #[path = "client_refresh.rs"]
 mod refresh;
-
+pub(crate) use connection_failure::can_retry_connection_attempt;
+pub(crate) use recovery::is_environment_offline_error;
 pub(crate) use recovery::is_retryable_recovery_error;
-#[cfg(test)]
+
+#[path = "client/connection_failure.rs"]
+mod connection_failure;
+use connection_failure::ConnectionFailure;
 pub(crate) use recovery::is_retryable_registry_error;
 pub(crate) use recovery::registry_recovery_retry_delay;
 use refresh::ConnectionAttempt;
@@ -224,8 +235,6 @@ pub(crate) struct SessionState {
 struct NetworkPolicyState {
     controller: ArcSwapOption<NetworkPolicyDecisionController>,
     cancelled: CancellationToken,
-    // 对位 codex 39f4277087：记录策略请求撤回的首个已知原因（决策 future
-    // 丢弃前发布；词汇在 exec-server-network-proxy `request_cancellation.rs`）
     cancellation: NetworkRequestCancellation,
     audit: Option<NetworkPolicyAuditContext>,
 }
@@ -263,7 +272,6 @@ pub(crate) struct Session {
 }
 
 struct Inner {
-    retired: CancellationToken,
     connection: StdMutex<ConnectionState>,
     connection_changed: watch::Sender<()>,
     // The remote transport delivers one shared notification stream for every
@@ -287,15 +295,16 @@ struct Inner {
     // Keep admission shared while recovered transports finish older requests.
     rpc_inbound_request_slots: Arc<Semaphore>,
     session_id: OnceLock<String>,
-    // 执行端环境元数据缓存：initialize 捎带即填充；旧服务端未捎带时首个
-    // environment_info() 调用回退单次 environment/info 拉取填充。clone 出的
-    // 客户端共享同一份（连接级不变量——同一执行端进程，元数据不会变）。
-    environment_info: OnceCell<EnvironmentInfo>,
+    retired: CancellationToken,
+    /// Caches metadata from initialization or the first successful info request for this client's lifetime.
+    environment_info: OnceCell<Arc<EnvironmentInfo>>,
     reconnect_strategy: Option<ExecServerReconnectStrategy>,
 }
 
 struct ConnectionState {
     status: ConnectionStatus,
+    // Publish registration renewal together with the recovered transport.
+    executor_registration_id: Option<String>,
     active_process_starts: usize,
     environment_connection_state_tx: watch::Sender<EnvironmentConnectionState>,
 }
@@ -303,7 +312,7 @@ struct ConnectionState {
 enum ConnectionStatus {
     Connected(Arc<RpcClient>),
     Recovering,
-    Failed(String),
+    Failed(ConnectionFailure),
 }
 
 impl ConnectionState {
@@ -317,14 +326,16 @@ impl ConnectionState {
             ConnectionStatus::Connected(rpc_client) if !rpc_client.is_disconnected() => {
                 EnvironmentConnectionState::Connected
             }
-            ConnectionStatus::Connected(_)
-            | ConnectionStatus::Recovering
-            | ConnectionStatus::Failed(_) => EnvironmentConnectionState::Disconnected,
+            ConnectionStatus::Connected(_) | ConnectionStatus::Recovering => {
+                EnvironmentConnectionState::Recovering
+            }
+            ConnectionStatus::Failed(_) => EnvironmentConnectionState::Disconnected,
         };
         let _ = self
             .environment_connection_state_tx
             .send_if_modified(|current| {
-                if *current == state {
+                // A terminal failure must wake callers waiting on recovery.
+                if *current == state && !matches!(self.status, ConnectionStatus::Failed(_)) {
                     false
                 } else {
                     *current = state;
@@ -344,6 +355,17 @@ enum RecoveryPolicy {
 pub struct ExecServerClient {
     inner: Arc<Inner>,
     recovery_policy: RecoveryPolicy,
+}
+
+/// State carried from a Noise readiness wait into the initialize RPC.
+///
+/// The span preserves the existing logical initialize operation while
+/// `timeout_for_error` keeps diagnostics tied to the caller's configured
+/// budget after readiness has consumed part of that budget.
+pub(crate) struct NoiseInitializeContext {
+    pub(crate) executor_registration_id: String,
+    pub(crate) span: tracing::Span,
+    pub(crate) timeout_for_error: Duration,
 }
 
 struct ActiveProcessStart {
@@ -372,6 +394,8 @@ impl Drop for PendingProcessStartSession {
 }
 
 type ConnectionResult = Result<ExecServerClient, Arc<ExecServerError>>;
+pub(super) type ConnectionObserver =
+    Arc<dyn Fn(Duration, crate::ConnectionAttemptOutcome) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct LazyRemoteExecServerClient {
@@ -384,6 +408,7 @@ pub struct LazyRemoteExecServerClient {
     current_client: Arc<StdMutex<Option<ExecServerClient>>>,
     reconnect: Arc<StdMutex<Option<Arc<ConnectionAttempt>>>>,
     refresh_lock: Arc<Mutex<()>>,
+    pub(super) connection_observer: Arc<OnceLock<ConnectionObserver>>,
     environment_connection_state_tx: watch::Sender<EnvironmentConnectionState>,
 }
 
@@ -400,6 +425,7 @@ impl LazyRemoteExecServerClient {
             current_client: Arc::new(StdMutex::new(None)),
             reconnect: Arc::new(StdMutex::new(None)),
             refresh_lock: Arc::new(Mutex::new(())),
+            connection_observer: Default::default(),
             environment_connection_state_tx: watch::channel(
                 EnvironmentConnectionState::Disconnected,
             )
@@ -407,15 +433,15 @@ impl LazyRemoteExecServerClient {
         }
     }
 
-    pub fn subscribe_connection_state(&self) -> watch::Receiver<EnvironmentConnectionState> {
+    pub(crate) fn subscribe_connection_state(&self) -> watch::Receiver<EnvironmentConnectionState> {
         self.environment_connection_state_tx.subscribe()
     }
 
-    pub fn start_connecting(&self) -> Option<AbortOnDropHandle<()>> {
+    pub(crate) fn start_connecting(&self) -> Option<AbortOnDropHandle<()>> {
         // Stdio starts a process, so keep it lazy until the environment is used.
         if matches!(
             self.transport_params,
-            Some(ExecServerTransportParams::StdioCommand { .. }) | None
+            Some(ExecServerTransportParams::StdioCommand { .. })
         ) {
             return None;
         }
@@ -431,12 +457,12 @@ impl LazyRemoteExecServerClient {
         )))
     }
 
-    pub fn startup_finished(&self) -> bool {
-        // 对位 codex eb49f491c6：显式 refresh 可在未轮询 startup 的情况下装入首个 client。
+    pub(crate) fn startup_finished(&self) -> bool {
+        // Explicit refresh can install the first client without polling startup.
         self.cached_client().is_some() || self.startup.result.get().is_some()
     }
 
-    pub fn readiness_result(&self) -> Option<Result<(), ExecServerError>> {
+    pub(crate) fn readiness_result(&self) -> Option<Result<(), ExecServerError>> {
         if let Some(client) = self.cached_client() {
             return client.readiness_result();
         }
@@ -446,42 +472,49 @@ impl LazyRemoteExecServerClient {
         })
     }
 
-    pub async fn status(&self) -> EnvironmentObservedStatus {
+    pub(crate) async fn status(&self) -> crate::EnvironmentObservedStatus {
+        if let Some(ExecServerTransportParams::Deferred(deferred)) = &self.transport_params
+            && let Some(Err(error)) = deferred.readiness.borrow().as_ref()
+        {
+            return crate::EnvironmentObservedStatus::Disconnected {
+                error: ExecServerError::ProvisioningFailed(error.clone()).to_string(),
+            };
+        }
         // Fail-fast lookup preserves the non-mutating contract: never start or recover a client.
         let client = match self.fail_fast().get().await {
             Ok(client) => client,
             Err(error) => {
                 // Without a completed startup attempt, there is no exec-server connection to probe.
                 if self.cached_client().is_none() && self.startup.result.get().is_none() {
-                    return EnvironmentObservedStatus::Pending;
+                    return crate::EnvironmentObservedStatus::Pending;
                 }
                 // A known connection failure is reported without retrying it as part of status.
-                return EnvironmentObservedStatus::Disconnected {
+                return crate::EnvironmentObservedStatus::Disconnected {
                     error: error.to_string(),
                 };
             }
         };
         // Every callable client is probed so callers never receive a cached health result.
         match client.environment_status().await {
-            Ok(_) => EnvironmentObservedStatus::Ready,
-            Err(error) => EnvironmentObservedStatus::Disconnected {
+            Ok(_) => crate::EnvironmentObservedStatus::Ready,
+            Err(error) => crate::EnvironmentObservedStatus::Disconnected {
                 error: error.to_string(),
             },
         }
     }
 
-    pub fn fail_fast(&self) -> Self {
+    pub(crate) fn fail_fast(&self) -> Self {
         Self {
             recovery_policy: RecoveryPolicy::FailFast,
             ..self.clone()
         }
     }
 
-    pub async fn wait_until_ready(&self) -> Result<(), ExecServerError> {
+    pub(crate) async fn wait_until_ready(&self) -> Result<(), ExecServerError> {
         self.initial_client().await.map(drop)
     }
 
-    pub async fn get(&self) -> Result<ExecServerClient, ExecServerError> {
+    pub(crate) async fn get(&self) -> Result<ExecServerClient, ExecServerError> {
         if matches!(self.recovery_policy, RecoveryPolicy::FailFast) {
             let client = match self.cached_client() {
                 Some(client) => client,
@@ -519,23 +552,34 @@ impl LazyRemoteExecServerClient {
     }
 
     async fn initial_client(&self) -> Result<ExecServerClient, ExecServerError> {
-        if self.can_reconnect()
+        let result = if self.can_reconnect()
             && (self.startup.cancelled.is_cancelled()
                 || self.startup.result.get().is_some_and(|result| {
                     result
                         .as_ref()
-                        .is_err_and(|error| recovery::is_retryable_recovery_error(error))
-                }))
+                        .is_err_and(|error| can_retry_connection_attempt(error))
+                })) {
+            Box::pin(self.reconnect()).await
+        } else {
+            self.startup
+                .result
+                .get_or_init(|| self.connect_once(&self.startup))
+                .await
+                .clone()
+                .map_err(ExecServerError::ConnectionAttempt)
+        };
+        // Ready may arrive before an older attempt publishes its provisioning failure.
+        if let Err(ExecServerError::ConnectionAttempt(error)) = &result
+            && matches!(error.as_ref(), ExecServerError::ProvisioningFailed(_))
+            && matches!(
+                &self.transport_params,
+                Some(ExecServerTransportParams::Deferred(deferred))
+                    if matches!(*deferred.readiness.borrow(), Some(Ok(())))
+            )
         {
             return Box::pin(self.reconnect()).await;
         }
-
-        self.startup
-            .result
-            .get_or_init(|| self.connect_once(&self.startup))
-            .await
-            .clone()
-            .map_err(ExecServerError::ConnectionAttempt)
+        result
     }
 
     async fn reconnect(&self) -> Result<ExecServerClient, ExecServerError> {
@@ -575,6 +619,11 @@ impl LazyRemoteExecServerClient {
             .filter(|client| !client.is_disconnected())
     }
 
+    pub(crate) fn cached_executor_registration_id(&self) -> Option<String> {
+        self.cached_client()
+            .and_then(|client| client.executor_registration_id())
+    }
+
     fn cached_client(&self) -> Option<ExecServerClient> {
         self.current_client
             .lock()
@@ -586,7 +635,8 @@ impl LazyRemoteExecServerClient {
         matches!(
             self.transport_params,
             Some(
-                ExecServerTransportParams::WebSocketUrl { .. }
+                ExecServerTransportParams::Deferred(_)
+                    | ExecServerTransportParams::WebSocketUrl { .. }
                     | ExecServerTransportParams::NoiseRendezvous { .. }
             )
         )
@@ -613,8 +663,8 @@ impl HttpClient for LazyRemoteExecServerClient {
 }
 
 impl LazyRemoteExecServerClient {
-    pub async fn environment_info(&self) -> Result<EnvironmentInfo, ExecServerError> {
-        self.get().await?.environment_info().await
+    pub(crate) async fn environment_info(&self) -> Result<EnvironmentInfo, ExecServerError> {
+        Ok(self.get().await?.environment_info().await?.as_ref().clone())
     }
 }
 
@@ -634,6 +684,12 @@ pub enum ExecServerError {
     WebSocketConfiguration(String),
     #[error("timed out waiting for exec-server initialize handshake after {timeout:?}")]
     InitializeTimedOut { timeout: Duration },
+    #[error(
+        "exec-server protocol error: timed out waiting for exec-server `{method}` response after {timeout:?}"
+    )]
+    RpcTimedOut { method: String, timeout: Duration },
+    #[error(transparent)]
+    ApplicationNetworkPolicy(#[from] nova_exec_server_http_client::NetworkPolicyDenied),
     #[error("exec-server transport closed")]
     Closed,
     #[error("{0}")]
@@ -644,6 +700,8 @@ pub enum ExecServerError {
     Json(#[from] serde_json::Error),
     #[error("HTTP request failed: {0}")]
     HttpRequest(String),
+    #[error("request not sent: {0}")]
+    RequestNotSent(String),
     #[error("authentication required: {0}")]
     AuthenticationRequired(String),
     #[error("exec-server protocol error: {0}")]
@@ -670,13 +728,16 @@ pub enum ExecServerError {
     ConnectionAttempt(#[source] Arc<ExecServerError>),
 }
 
-impl From<nova_exec_server_relay_protocol::RelayFrameError> for ExecServerError {
-    fn from(error: nova_exec_server_relay_protocol::RelayFrameError) -> Self {
-        Self::Protocol(error.to_string())
-    }
-}
-
 impl ExecServerClient {
+    fn executor_registration_id(&self) -> Option<String> {
+        self.inner
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .executor_registration_id
+            .clone()
+    }
+
     fn attach_environment_connection_state(
         &self,
         state_tx: watch::Sender<EnvironmentConnectionState>,
@@ -711,9 +772,7 @@ impl ExecServerClient {
             ConnectionStatus::Connected(_) | ConnectionStatus::Recovering => Err(
                 ExecServerError::Disconnected("exec-server environment is recovering".to_string()),
             ),
-            ConnectionStatus::Failed(message) => {
-                Err(ExecServerError::Disconnected(message.clone()))
-            }
+            ConnectionStatus::Failed(message) => Err(message.clone().into()),
         }
     }
 
@@ -728,27 +787,53 @@ impl ExecServerClient {
         &self,
         rpc_client: &RpcClient,
         options: ExecServerClientConnectOptions,
+        noise_context: Option<NoiseInitializeContext>,
     ) -> Result<InitializeResponse, ExecServerError> {
         let ExecServerClientConnectOptions {
             client_name,
             initialize_timeout,
             resume_session_id,
         } = options;
+        let timeout_for_error = noise_context
+            .as_ref()
+            .map_or(initialize_timeout, |context| context.timeout_for_error);
 
         timeout(initialize_timeout, async {
-            let response: InitializeResponse = rpc_client
-                .call(
-                    INITIALIZE_METHOD,
-                    &InitializeParams {
-                        client_name,
-                        resume_session_id,
-                    },
-                )
-                .await?;
-            // 协议版本 major 匹配（对位 nova-exec-server-client py 侧的
-            // `_check_protocol_version` 与 PROTOCOL.md 版本协商节——major 不等即
-            // 不兼容，minor 只增不减）：旧服务端线上省略该字段（serde 缺省空串）
-            // 放行兼容。
+            let params = InitializeParams {
+                client_name,
+                resume_session_id,
+            };
+            let response: InitializeResponse = if let Some(noise_context) = noise_context {
+                // This is the one RPC whose wire method and trace operation
+                // intentionally differ: preserve the compatibility initialize
+                // parent while measuring only the actual RPC as initialize_rpc.
+                let initialize_rpc_span = tracing::info_span!(
+                    parent: &noise_context.span,
+                    "nova.exec_server.remote.initialize_rpc",
+                    otel.kind = "client",
+                    otel.name = "nova.exec_server.remote.initialize_rpc",
+                );
+                let response = rpc_client
+                    .call_untraced(INITIALIZE_METHOD, &params)
+                    .instrument(initialize_rpc_span)
+                    .await;
+                drop(noise_context);
+                response?
+            } else {
+                rpc_client.call(INITIALIZE_METHOD, &params).await?
+            };
+            let session_id = self
+                .inner
+                .session_id
+                .get_or_init(|| response.session_id.clone());
+            if session_id != &response.session_id {
+                return Err(ExecServerError::Protocol(format!(
+                    "exec-server initialized an unexpected session {}",
+                    response.session_id
+                )));
+            }
+            // 对位 PROTOCOL.md 与 Python 客户端 _check_protocol_version：
+            // major 不等即拒绝；旧服务端缺省/空串（线上省略字段）放行。
             if !response.protocol_version.is_empty() {
                 let server_major = response
                     .protocol_version
@@ -761,21 +846,11 @@ impl ExecServerClient {
                     .unwrap_or_default();
                 if server_major != client_major {
                     return Err(ExecServerError::Protocol(format!(
-                        "exec-server protocol version {} is incompatible with client {}",
+                        "exec-server protocol version {} is incompatible with client {} (major mismatch)",
                         response.protocol_version,
                         crate::protocol::PROTOCOL_VERSION
                     )));
                 }
-            }
-            let session_id = self
-                .inner
-                .session_id
-                .get_or_init(|| response.session_id.clone());
-            if session_id != &response.session_id {
-                return Err(ExecServerError::Protocol(format!(
-                    "exec-server initialized an unexpected session {}",
-                    response.session_id
-                )));
             }
             rpc_client
                 .notify(INITIALIZED_METHOD, &serde_json::json!({}))
@@ -784,59 +859,72 @@ impl ExecServerClient {
         })
         .await
         .map_err(|_| ExecServerError::InitializeTimedOut {
-            timeout: initialize_timeout,
+            timeout: timeout_for_error,
         })?
     }
 
     pub async fn exec(&self, params: ExecParams) -> Result<ExecResponse, ExecServerError> {
-        // v1.11 终态：process/start 与 fs 方法同一纪律——policyContext 承载策略目录
+        self.ensure_network_proxy_capabilities(&params).await?;
         self.call(EXEC_METHOD, &WireExecParams::from(params)).await
     }
 
-    /// 返回缓存的执行端环境元数据；initialize 未捎带时惰性经 environment/info
-    /// 拉取一次并填充缓存（同一连接生命周期内不再重复请求）。
-    pub async fn environment_info(&self) -> Result<EnvironmentInfo, ExecServerError> {
+    async fn ensure_network_proxy_capabilities(
+        &self,
+        params: &ExecParams,
+    ) -> Result<(), ExecServerError> {
+        let proxy = params.network_proxy.as_ref().map(|launch| &launch.proxy);
+        let needs_review = proxy.is_some_and(|proxy| !proxy.review_domains.is_empty());
+        let needs_capture = params.requests_transparent_tcp();
+        if !needs_review && !needs_capture {
+            return Ok(());
+        }
+        let info = self.environment_info().await?;
+        if needs_review && !info.capabilities.network_proxy_review_domains {
+            return Err(ExecServerError::Protocol(
+                "selected exec-server does not support managed network review domains".to_string(),
+            ));
+        }
+        if needs_capture && !info.capabilities.network_proxy_transparent_tcp {
+            return Err(ExecServerError::Protocol(
+                "selected exec-server does not support transparent TCP".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns shared cached executor metadata, fetching it lazily if initialization omitted it.
+    pub async fn environment_info(&self) -> Result<Arc<EnvironmentInfo>, ExecServerError> {
         self.inner
             .environment_info
-            .get_or_try_init(|| self.force_environment_info())
+            .get_or_try_init(|| async { self.force_environment_info().await.map(Arc::new) })
             .await
             .cloned()
     }
 
-    /// 拉取执行端元数据（不读缓存、不写缓存的强制刷新）。
-    // 对位 codex 67352b5b4a：外层 timeout 同时包住发送侧——卡死的传输可能积满
-    // 出站队列使请求阻塞在发送上；超时即关闭所探连接并请求会话恢复，直接返回
-    // 超时错误不重试该失败请求。
+    /// Fetches executor metadata over RPC without reading or updating the cache.
+    // TODO: Remove after app-server migrates off this call.
     pub async fn force_environment_info(&self) -> Result<EnvironmentInfo, ExecServerError> {
-        let rpc_client = self.rpc_client().await?;
-        // Bound sending as well as receiving: a stuck transport can fill the outbound queue.
-        let result = timeout(
-            ENVIRONMENT_INFO_TIMEOUT,
-            rpc_client.call(ENVIRONMENT_INFO_METHOD, &()),
-        )
-        .await;
-        match result {
-            Ok(result) => self.map_rpc_call_result(result),
-            Err(_) => {
-                let error = ExecServerError::from(RpcCallError::TimedOut {
-                    method: ENVIRONMENT_INFO_METHOD.to_string(),
-                    timeout: ENVIRONMENT_INFO_TIMEOUT,
-                });
-                // Retire only the connection we probed; recovery ignores a stale client.
-                rpc_client.close_transport().await;
-                self.inner.request_recovery(rpc_client, error.to_string());
-                Err(error)
-            }
-        }
+        self.call_with_timeout_recovery(ENVIRONMENT_INFO_METHOD, &(), ENVIRONMENT_INFO_TIMEOUT)
+            .await
     }
 
-    /// 代读执行端本机配置层栈（environmentConfig/read，v1.4 起——能力位
-    /// environmentConfigRead 门控；executor 只代读不合并，层裁决归客户端）。
+    /// Reads configuration without imposing an additional RPC timeout.
     pub async fn read_environment_config(
         &self,
         params: EnvironmentConfigReadParams,
     ) -> Result<EnvironmentConfigReadResponse, ExecServerError> {
         self.call(ENVIRONMENT_CONFIG_READ_METHOD, &params).await
+    }
+
+    /// Bounds the RPC after connecting, recovering reconnectable transports on timeout.
+    /// Transports without a reconnect strategy remain open after a timeout.
+    pub async fn read_environment_config_with_timeout(
+        &self,
+        params: EnvironmentConfigReadParams,
+        rpc_timeout: Duration,
+    ) -> Result<EnvironmentConfigReadResponse, ExecServerError> {
+        self.call_with_timeout_recovery(ENVIRONMENT_CONFIG_READ_METHOD, &params, rpc_timeout)
+            .await
     }
 
     pub async fn environment_status(&self) -> Result<EnvironmentStatus, ExecServerError> {
@@ -891,7 +979,7 @@ impl ExecServerClient {
         &self,
         process_id: &ProcessId,
     ) -> Result<TerminateResponse, ExecServerError> {
-        // 对位 codex 39f4277087：closed 通知可能先于终止响应到达
+        // A close notification may arrive before the termination response.
         if let Some(session) = self.inner.get_session(process_id) {
             session
                 .network_policy
@@ -915,9 +1003,32 @@ impl ExecServerClient {
             .await
     }
 
-    pub async fn fs_open(&self, params: FsOpenParams) -> Result<FsOpenResponse, ExecServerError> {
-        self.call(FS_OPEN_METHOD, &WireFsOpenParams::from(params))
-            .await
+    pub(crate) async fn supports_file_write_streaming(&self) -> Result<bool, ExecServerError> {
+        Ok(self
+            .environment_info()
+            .await?
+            .capabilities
+            .file_write_streaming)
+    }
+
+    /// Returns an owned future so callers can finish an open after they stop waiting for it.
+    pub fn fs_open(
+        &self,
+        params: FsOpenParams,
+    ) -> impl Future<Output = Result<FsOpenResponse, ExecServerError>> + Send + 'static {
+        let client = self.clone();
+        async move {
+            // Older executors ignore the mode field and could silently return a read-only handle.
+            if params.mode == FsOpenMode::Replace && !client.supports_file_write_streaming().await?
+            {
+                return Err(ExecServerError::Protocol(
+                    "exec-server does not support writable file streams".to_string(),
+                ));
+            }
+            client
+                .call(FS_OPEN_METHOD, &WireFsOpenParams::from(params))
+                .await
+        }
     }
 
     pub async fn fs_read_block(
@@ -927,16 +1038,15 @@ impl ExecServerClient {
         self.call(FS_READ_BLOCK_METHOD, &params).await
     }
 
-    /// fs/writeBlock：显式 offset 定位写（对位 codex `ExecServerClient::fs_write_block`）。
-    ///
-    /// 注：上游在此按 `fileWriteStreaming` 能力位本地门控（旧 executor 会把 replace
-    /// 打开静默降级为只读句柄）；nova 两侧同仓发布（协议 major 不匹配即拒连），
-    /// 能力门落地在 py 客户端（packages/nova_exec_server_client，对位
-    /// codex e7798c9944），Rust 客户端保持薄转发供集成测试直验服务端行为。
     pub async fn fs_write_block(
         &self,
         params: FsWriteBlockParams,
     ) -> Result<FsWriteBlockResponse, ExecServerError> {
+        if !self.supports_file_write_streaming().await? {
+            return Err(ExecServerError::Protocol(
+                "exec-server does not support writable file streams".to_string(),
+            ));
+        }
         self.call(FS_WRITE_BLOCK_METHOD, &params).await
     }
 
@@ -962,6 +1072,41 @@ impl ExecServerClient {
         self.call(
             FS_CREATE_DIRECTORY_METHOD,
             &WireFsCreateDirectoryParams::from(params),
+        )
+        .await
+    }
+
+    pub(crate) async fn fs_watch_missing(
+        &self,
+        missing: Vec<nova_exec_server_utils_path_uri::PathUri>,
+        present: Option<nova_exec_server_utils_path_uri::PathUri>,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<()>>, ExecServerError> {
+        if !self.environment_info().await?.capabilities.fs_watch_missing {
+            return Ok(None);
+        }
+        Ok(self
+            .rpc_client()
+            .await?
+            .watch_missing(missing, present)
+            .await?)
+    }
+
+    pub(crate) fn supports_metadata_batch(&self) -> bool {
+        self.inner
+            .environment_info
+            .get()
+            .is_some_and(|info| info.capabilities.fs_metadata_batch)
+    }
+
+    pub(crate) async fn fs_get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+    ) -> Result<FsGetMetadataBatchResponse, ExecServerError> {
+        // 对位其他 fs 方法：发送侧经 Wire 转换（policyContext 形状），
+        // 不再把内部平铺 sandbox 直接摆上线。
+        self.call(
+            FS_GET_METADATA_BATCH_METHOD,
+            &WireFsGetMetadataBatchParams::from(params),
         )
         .await
     }
@@ -1017,8 +1162,6 @@ impl ExecServerClient {
             .await
     }
 
-    // 对位 codex 39f4277087：client 侧 process_start span（process.id 经
-    // trace_process_id 限长——遥测恢复批补漏的调用点）
     #[tracing::instrument(
         name = "nova.exec_server.process_start",
         skip_all,
@@ -1029,6 +1172,7 @@ impl ExecServerClient {
         params: ExecParams,
         network_policy_decider: Option<Arc<dyn NetworkPolicyDecider>>,
     ) -> Result<Session, ExecServerError> {
+        self.ensure_network_proxy_capabilities(&params).await?;
         let policy_decision_timeout_ms = params
             .network_proxy
             .as_ref()
@@ -1093,12 +1237,9 @@ impl ExecServerClient {
             let (result_received_tx, result_received_rx) = tokio::sync::oneshot::channel();
             let process_start_task = async move {
                 let _active_start = active_start;
+                let wire_params = WireExecParams::from(params);
                 match client
-                    .call_rpc::<_, ExecResponse>(
-                        &rpc_client,
-                        EXEC_METHOD,
-                        &WireExecParams::from(params),
-                    )
+                    .call_rpc::<_, ExecResponse>(&rpc_client, EXEC_METHOD, &wire_params)
                     .await
                 {
                     Ok(response) => {
@@ -1186,13 +1327,11 @@ impl ExecServerClient {
                 Some(Ok(()))
             }
             ConnectionStatus::Connected(_) | ConnectionStatus::Recovering => None,
-            ConnectionStatus::Failed(message) => {
-                Some(Err(ExecServerError::Disconnected(message.clone())))
-            }
+            ConnectionStatus::Failed(message) => Some(Err(message.clone().into())),
         }
     }
 
-    pub async fn connect(
+    pub(crate) async fn connect(
         connection: JsonRpcConnection,
         options: ExecServerClientConnectOptions,
     ) -> Result<Self, ExecServerError> {
@@ -1204,14 +1343,46 @@ impl ExecServerClient {
         options: ExecServerClientConnectOptions,
         reconnect_strategy: Option<ExecServerReconnectStrategy>,
     ) -> Result<Self, ExecServerError> {
+        Self::connect_with_recovery_inner(
+            connection,
+            options,
+            reconnect_strategy,
+            /*noise_context*/ None,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_recovery_and_noise_context(
+        connection: JsonRpcConnection,
+        options: ExecServerClientConnectOptions,
+        reconnect_strategy: Option<ExecServerReconnectStrategy>,
+        noise_context: NoiseInitializeContext,
+    ) -> Result<Self, ExecServerError> {
+        Self::connect_with_recovery_inner(
+            connection,
+            options,
+            reconnect_strategy,
+            Some(noise_context),
+        )
+        .await
+    }
+
+    async fn connect_with_recovery_inner(
+        connection: JsonRpcConnection,
+        options: ExecServerClientConnectOptions,
+        reconnect_strategy: Option<ExecServerReconnectStrategy>,
+        noise_context: Option<NoiseInitializeContext>,
+    ) -> Result<Self, ExecServerError> {
         let (rpc_client, events_rx) = RpcClient::new(connection);
         let rpc_client = Arc::new(rpc_client);
         let session_id = OnceLock::new();
         let (connection_changed, _connection_changed_rx) = watch::channel(());
         let inner = Arc::new(Inner {
-            retired: CancellationToken::new(),
             connection: StdMutex::new(ConnectionState {
                 status: ConnectionStatus::Connected(Arc::clone(&rpc_client)),
+                executor_registration_id: noise_context
+                    .as_ref()
+                    .map(|context| context.executor_registration_id.clone()),
                 active_process_starts: 0,
                 environment_connection_state_tx: watch::channel(
                     EnvironmentConnectionState::Connected,
@@ -1228,6 +1399,7 @@ impl ExecServerClient {
             http_body_stream_next_id: AtomicU64::new(1),
             rpc_inbound_request_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SERVER_CALLS)),
             session_id,
+            retired: CancellationToken::new(),
             environment_info: OnceCell::new(),
             reconnect_strategy,
         });
@@ -1239,12 +1411,13 @@ impl ExecServerClient {
         // before initialize returns. Drain them immediately so a burst cannot
         // fill the bounded event channel and block the initialize response.
         client.spawn_rpc_reader(&rpc_client, events_rx);
-        let initialize_response = client.initialize_rpc(&rpc_client, options).await?;
-        // initialize 捎带的环境元数据直接填充缓存，后续 environment_info() 零往返
+        let initialize_response = client
+            .initialize_rpc(&rpc_client, options, noise_context)
+            .await?;
         if let Some(info) = initialize_response.environment_info {
             assert!(
-                client.inner.environment_info.set(info).is_ok(),
-                "new client environment info cache must be empty"
+                client.inner.environment_info.set(Arc::new(info)).is_ok(),
+                "new client metadata cache must be empty"
             );
         }
         Ok(client)
@@ -1257,6 +1430,35 @@ impl ExecServerClient {
     {
         let rpc_client = self.rpc_client().await?;
         self.call_rpc(&rpc_client, method, params).await
+    }
+
+    async fn call_with_timeout_recovery<P, T>(
+        &self,
+        method: &str,
+        params: &P,
+        call_timeout: Duration,
+    ) -> Result<T, ExecServerError>
+    where
+        P: serde::Serialize,
+        T: serde::de::DeserializeOwned,
+    {
+        let rpc_client = self.rpc_client().await?;
+        // Bound sending as well as receiving: a stuck transport can fill the outbound queue.
+        match timeout(call_timeout, rpc_client.call(method, params)).await {
+            Ok(result) => self.map_rpc_call_result(result),
+            Err(_) => {
+                let error = ExecServerError::RpcTimedOut {
+                    method: method.to_string(),
+                    timeout: call_timeout,
+                };
+                if self.inner.reconnect_strategy.is_some() {
+                    // Retire only the connection we probed; recovery ignores a stale client.
+                    rpc_client.close_transport().await;
+                    self.inner.request_recovery(rpc_client, error.to_string());
+                }
+                Err(error)
+            }
+        }
     }
 
     async fn call_rpc<P, T>(
@@ -1329,9 +1531,7 @@ impl From<RpcCallError> for ExecServerError {
                 code: error.code,
                 message: error.message,
             },
-            RpcCallError::TimedOut { method, timeout } => Self::Protocol(format!(
-                "timed out waiting for exec-server `{method}` response after {timeout:?}"
-            )),
+            RpcCallError::TimedOut { method, timeout } => Self::RpcTimedOut { method, timeout },
             RpcCallError::PendingRequestLimitExceeded { limit } => Self::Protocol(format!(
                 "exec-server has reached its limit of {limit} pending requests"
             )),
@@ -1418,7 +1618,6 @@ impl SessionState {
             let is_closed = matches!(&event, ExecProcessEvent::Closed { .. });
             ordered_events.closed_published |= is_closed;
             published_closed |= is_closed;
-            // 对位 codex 39f4277087：exit 与 closed 都发布后才记 ProcessFinished
             if is_closed && ordered_events.exit_published {
                 self.network_policy
                     .cancellation
@@ -1655,8 +1854,8 @@ impl Inner {
         // Do not register a process session that can never receive environment
         // notifications. Without this check, remote MCP startup could create a
         // dead session and wait for process output that will never arrive.
-        if let Some(message) = self.failure_message() {
-            return Err(ExecServerError::Disconnected(message));
+        if let Some(message) = self.connection_failure() {
+            return Err(message.into());
         }
         let sessions = self.sessions.load();
         if sessions.contains_key(process_id) {
@@ -1833,11 +2032,13 @@ async fn handle_server_notification(
 mod tests {
     use futures::SinkExt;
     use futures::StreamExt;
+    use http::HeaderMap;
     use nova_exec_server_http_client::HttpClientFactory;
     use nova_exec_server_http_client::OutboundProxyPolicy;
     use nova_exec_server_protocol::JSONRPCMessage;
     use nova_exec_server_protocol::JSONRPCNotification;
     use nova_exec_server_protocol::JSONRPCResponse;
+    use nova_exec_server_protocol_core::models::PermissionProfile;
     use nova_exec_server_utils_path_uri::PathUri;
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::SdkTracerProvider;
@@ -1869,12 +2070,16 @@ mod tests {
     use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::prelude::*;
 
-    use super::EnvironmentObservedStatus;
     use super::ExecServerClient;
     use super::ExecServerClientConnectOptions;
+    use super::ExecServerError;
     use super::LazyRemoteExecServerClient;
+    use crate::Environment;
+    use crate::EnvironmentObservedStatus;
+    use crate::ExecutorFileSystem;
+    use crate::FileSystemSandboxContext;
     use crate::ProcessId;
-    #[cfg(not(windows))]
+    use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
     use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT;
     use crate::client_api::ExecServerTransportParams;
     use crate::client_api::RemoteExecServerConnectArgs;
@@ -1888,21 +2093,31 @@ mod tests {
     use crate::protocol::EXEC_OUTPUT_DELTA_METHOD;
     use crate::protocol::EXEC_READ_METHOD;
     use crate::protocol::EXEC_WRITE_METHOD;
+    use crate::protocol::EnvironmentInfo;
     use crate::protocol::ExecClosedNotification;
     use crate::protocol::ExecExitedNotification;
     use crate::protocol::ExecOutputDeltaNotification;
     use crate::protocol::ExecOutputStream;
     use crate::protocol::ExecParams;
     use crate::protocol::ExecResponse;
+    use crate::protocol::FS_CLOSE_METHOD;
+    use crate::protocol::FS_OPEN_METHOD;
+    use crate::protocol::FS_WRITE_FILE_METHOD;
+    use crate::protocol::FsOpenMode;
+    use crate::protocol::FsOpenParams;
+    use crate::protocol::FsWriteBlockParams;
+    use crate::protocol::FsWriteFileParams;
     use crate::protocol::INITIALIZE_METHOD;
     use crate::protocol::INITIALIZED_METHOD;
     use crate::protocol::InitializeResponse;
     use crate::protocol::ProcessOutputChunk;
     use crate::protocol::ProcessSandboxType;
     use crate::protocol::ReadResponse;
+    use crate::protocol::WireFsWriteFileParams;
     use crate::protocol::WriteParams;
     use crate::protocol::WriteResponse;
     use crate::protocol::WriteStatus;
+    use crate::remote_file_system::RemoteFileSystem;
 
     async fn read_jsonrpc_line<R>(lines: &mut tokio::io::Lines<BufReader<R>>) -> JSONRPCMessage
     where
@@ -1927,12 +2142,11 @@ mod tests {
             .expect("json-rpc line should write");
     }
 
-    // Dispatch 版 set_default，避开单订阅者 fast-path。subscriber 先生效，
-    // 随后重建全局 callsite 兴趣缓存，再创建父子 span；否则并发用例留下的
-    // disabled 缓存会让 outbound span 复用父 span id。
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn process_start_propagates_caller_trace_context_across_background_task() {
-        let _trace_test_guard = crate::TRACING_TEST_LOCK.lock().await;
+        // 与 rpc.rs 遥测测试共用全局锁（lib.rs TRACING_TEST_LOCK）——本测试
+        // 会重建 callsite 兴趣缓存，与其他切换 subscriber 的测试互斥。
+        let _telemetry_guard = crate::TRACING_TEST_LOCK.lock().await;
         let (client_stdin, server_reader) = duplex(1 << 20);
         let (mut server_writer, client_stdout) = duplex(1 << 20);
         let server = tokio::spawn(async move {
@@ -2005,10 +2219,7 @@ mod tests {
                     nova_exec_server_otel::OtelProvider::trace_export_filter,
                 )),
         );
-        let dispatch = tracing::Dispatch::new(subscriber);
-        // Dispatch 版 set_default，避开单订阅者 fast-path（对位 codex 修法）；
-        // 订阅者先生效，span 后创建（顺序反了父 span 拿不到 otel 上下文）
-        let _subscriber_guard = tracing::dispatcher::set_default(&dispatch);
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
         let parent_span = tracing::info_span!("process-start-parent");
         let expected_trace = nova_exec_server_otel::span_w3c_trace_context(&parent_span)
@@ -2018,13 +2229,13 @@ mod tests {
         let session = client
             .start_process(
                 ExecParams {
-                    metadata: None,
+                    metadata: Default::default(),
                     process_id: process_id.clone(),
                     argv: vec!["true".to_string()],
                     cwd: PathUri::from_host_native_path(std::env::current_dir().expect("cwd"))
                         .expect("cwd URI"),
-                    env_policy: None,
                     shell_snapshot: None,
+                    env_policy: None,
                     env: HashMap::new(),
                     tty: false,
                     pipe_stdin: false,
@@ -2103,6 +2314,21 @@ mod tests {
         session_id: &str,
         expected_resume_session_id: Option<&str>,
     ) {
+        complete_websocket_initialize_with_environment_info(
+            websocket,
+            session_id,
+            expected_resume_session_id,
+            /*environment_info*/ None,
+        )
+        .await;
+    }
+
+    async fn complete_websocket_initialize_with_environment_info(
+        websocket: &mut WebSocketStream<TcpStream>,
+        session_id: &str,
+        expected_resume_session_id: Option<&str>,
+        environment_info: Option<EnvironmentInfo>,
+    ) {
         let initialize = read_jsonrpc_websocket(websocket).await;
         let request = match initialize {
             JSONRPCMessage::Request(request) if request.method == INITIALIZE_METHOD => request,
@@ -2122,7 +2348,7 @@ mod tests {
                 result: serde_json::to_value(InitializeResponse {
                     session_id: session_id.to_string(),
                     protocol_version: crate::protocol::PROTOCOL_VERSION.to_string(),
-                    environment_info: None,
+                    environment_info,
                 })
                 .expect("initialize response should serialize"),
             }),
@@ -2179,6 +2405,7 @@ mod tests {
             nova_exec_server_http_client::HttpClientFactory::new(
                 nova_exec_server_http_client::OutboundProxyPolicy::ReqwestDefault,
             ),
+            /*started*/ &mut None,
         )
         .await
         .expect("stdio transport should connect");
@@ -2201,8 +2428,7 @@ mod tests {
                 cwd: None,
             },
             client_name: "stdio-test-client".to_string(),
-            // CI runner 上 powershell 冷启动可超过 1s，放宽避免误报。
-            initialize_timeout: Duration::from_secs(15),
+            initialize_timeout: DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT,
             resume_session_id: None,
         })
         .await
@@ -2564,8 +2790,265 @@ mod tests {
         server.await.expect("server task should finish");
     }
 
-    // 对位 codex 67352b5b4a：补 health_check_timed_out 变体——environment/info 无人应答时
-    // 客户端须自行超时、关闭连接并恢复同一会话（client 实例保留）。
+    #[test_case::test_case(Some(EnvironmentInfo::local()); "from_initialize")]
+    #[test_case::test_case(Some(EnvironmentInfo {
+        executor_version: "1.2.3-alpha.4".to_string(),
+        provider_id: Some("sha256:fb4f62da3e84f6864dcec8ede7bc66f1c96ecaeaf55f8a786b85df994057c8ac".to_string()),
+        ..EnvironmentInfo::local()
+    }); "with_executor_metadata")]
+    #[test_case::test_case(Some(EnvironmentInfo {
+        capabilities: Default::default(),
+        ..EnvironmentInfo::local()
+    }); "without_optional_methods")]
+    #[test_case::test_case(None; "legacy_server")]
+    #[tokio::test]
+    async fn environment_info_is_cached(
+        initial_environment_info: Option<EnvironmentInfo>,
+    ) -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let websocket_url = format!("ws://{}", listener.local_addr()?);
+        let expected_info = initial_environment_info
+            .clone()
+            .unwrap_or_else(EnvironmentInfo::local);
+        let server_info = expected_info.clone();
+        let server = tokio::spawn(async move {
+            let mut websocket = accept_websocket(&listener).await;
+            complete_websocket_initialize_with_environment_info(
+                &mut websocket,
+                "session-1",
+                /*expected_resume_session_id*/ None,
+                initial_environment_info.clone(),
+            )
+            .await;
+            if initial_environment_info.is_none() {
+                let JSONRPCMessage::Request(request) = read_jsonrpc_websocket(&mut websocket).await
+                else {
+                    panic!("expected environment info request");
+                };
+                assert_eq!(request.method, "environment/info");
+                write_jsonrpc_websocket(
+                    &mut websocket,
+                    JSONRPCMessage::Response(JSONRPCResponse {
+                        id: request.id,
+                        result: serde_json::to_value(server_info)
+                            .expect("environment info should serialize"),
+                    }),
+                )
+                .await;
+            }
+        });
+        let client = ExecServerClient::connect_websocket(RemoteExecServerConnectArgs {
+            websocket_url,
+            client_name: "metadata-test".to_string(),
+            connect_timeout: Duration::from_secs(1),
+            initialize_timeout: Duration::from_secs(1),
+            resume_session_id: None,
+            http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        })
+        .await?;
+
+        let info = client.environment_info().await?;
+        assert_eq!(info.as_ref(), &expected_info);
+        server.await?;
+        // The server is gone, so a cloned client must use the shared cache.
+        let cached_info = client.clone().environment_info().await?;
+        assert_eq!(cached_info.as_ref(), &expected_info);
+        assert!(Arc::ptr_eq(&info, &cached_info));
+        if !info.capabilities.fs_watch_missing {
+            // The old executor has disconnected: probing an unsupported RPC would fail.
+            assert!(
+                client
+                    .fs_watch_missing(
+                        vec![PathUri::parse("file:///workspace/.agents/skills")?],
+                        /*present*/ None
+                    )
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    /// Old executors receive one sandboxed writeFile, never an open they would mistake for a read.
+    #[tokio::test]
+    async fn old_executor_receives_buffered_replacement_and_keeps_read_only_opens()
+    -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let websocket_url = format!("ws://{}", listener.local_addr()?);
+        let read_open = FsOpenParams {
+            handle_id: "read-handle".to_string(),
+            path: PathUri::parse("file:///tmp/existing.txt")?,
+            mode: FsOpenMode::Read,
+            sandbox: None,
+        };
+        let sandbox = FileSystemSandboxContext::from_permission_profile(
+            PermissionProfile::workspace_write(),
+            PathUri::parse("file:///tmp")?,
+        );
+        let expected_write = WireFsWriteFileParams::from(FsWriteFileParams {
+            path: read_open.path.clone(),
+            data_base64: "AP9oaQ==".to_string(),
+            follow_symlinks: None,
+            sandbox: Some(sandbox.clone()),
+        });
+        let server = tokio::spawn(async move {
+            let mut websocket = accept_websocket(&listener).await;
+            let mut info = EnvironmentInfo::local();
+            info.capabilities.file_write_streaming = false;
+            complete_websocket_initialize_with_environment_info(
+                &mut websocket,
+                "session-1",
+                /*expected_resume_session_id*/ None,
+                Some(info),
+            )
+            .await;
+            let JSONRPCMessage::Request(write) = read_jsonrpc_websocket(&mut websocket).await
+            else {
+                panic!("expected buffered write");
+            };
+            assert_eq!(write.method, FS_WRITE_FILE_METHOD);
+            assert_eq!(
+                write.params,
+                Some(serde_json::to_value(expected_write).expect("serialize legacy write"))
+            );
+            write_jsonrpc_websocket(
+                &mut websocket,
+                JSONRPCMessage::Response(JSONRPCResponse {
+                    id: write.id,
+                    result: serde_json::json!({}),
+                }),
+            )
+            .await;
+            let JSONRPCMessage::Request(request) = read_jsonrpc_websocket(&mut websocket).await
+            else {
+                panic!("expected read-only open");
+            };
+            assert_eq!(request.method, FS_OPEN_METHOD);
+            assert_eq!(
+                request.params,
+                Some(serde_json::json!({
+                    "handleId": "read-handle",
+                    "path": "file:///tmp/existing.txt",
+                    "mode": "read",
+                    "sandbox": null,
+                }))
+            );
+            write_jsonrpc_websocket(
+                &mut websocket,
+                JSONRPCMessage::Response(JSONRPCResponse {
+                    id: request.id,
+                    result: serde_json::json!({ "handleId": "read-handle" }),
+                }),
+            )
+            .await;
+        });
+        let remote = LazyRemoteExecServerClient::new(
+            ExecServerTransportParams::websocket_url(
+                websocket_url,
+                DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
+            ),
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        );
+        let client = remote.get().await?;
+        let fs = RemoteFileSystem::new(remote);
+        // A source error precedes any legacy write, so the server must see only the complete file.
+        let broken = futures::stream::iter([
+            Ok(bytes::Bytes::from_static(b"partial")),
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        ]);
+        let error = fs
+            .write_file_stream(&read_open.path, broken.boxed(), Some(&sandbox))
+            .await
+            .expect_err("source error");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let contents = futures::stream::iter([b"\x00\xff", b"hi"])
+            .map(|chunk| Ok(bytes::Bytes::from_static(chunk)));
+        let written = fs
+            .write_file_stream(&read_open.path, contents.boxed(), Some(&sandbox))
+            .await?;
+        assert_eq!(written, 4);
+        let error = client
+            .fs_open(FsOpenParams {
+                mode: FsOpenMode::Replace,
+                ..read_open.clone()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ExecServerError::Protocol(_)));
+        let error = client
+            .fs_write_block(FsWriteBlockParams {
+                handle_id: "write-handle".to_string(),
+                offset: 0,
+                chunk: vec![1].into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ExecServerError::Protocol(_)));
+        // This read-only open must be the next request; there is no stream handle to close.
+        client.fs_open(read_open).await?;
+        server.await?;
+        Ok(())
+    }
+
+    /// An open that completes after cancellation must close that exact handle.
+    #[tokio::test]
+    async fn cancelled_streaming_replacement_closes_pending_open() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let websocket_url = format!("ws://{}", listener.local_addr()?);
+        let fs = Environment::create_for_tests(Some(websocket_url))?.get_filesystem();
+        let path = PathUri::parse("file:///tmp/cancelled.bin")?;
+        let contents = futures::stream::poll_fn(|_| panic!("cancelled write polled its source"));
+        let mut write = fs.write_file_stream(&path, contents.boxed(), /*sandbox*/ None);
+
+        let receive_open = async {
+            let mut ws = accept_websocket(&listener).await;
+            complete_websocket_initialize_with_environment_info(
+                &mut ws,
+                "session-1",
+                /*expected_resume_session_id*/ None,
+                Some(EnvironmentInfo::local()),
+            )
+            .await;
+            let JSONRPCMessage::Request(open) = read_jsonrpc_websocket(&mut ws).await else {
+                panic!("expected fs/open");
+            };
+            assert_eq!(open.method, FS_OPEN_METHOD);
+            (ws, open)
+        };
+        let (mut ws, open) = tokio::select! {
+            open = receive_open => open,
+            result = &mut write => panic!("write must wait for open: {result:?}"),
+        };
+        drop(write);
+
+        let params = open.params.expect("fs/open params");
+        let handle = params["handleId"].as_str().expect("handleId");
+        let handle = serde_json::json!({"handleId": handle});
+        write_jsonrpc_websocket(
+            &mut ws,
+            JSONRPCMessage::Response(JSONRPCResponse {
+                id: open.id,
+                result: handle.clone(),
+            }),
+        )
+        .await;
+        let JSONRPCMessage::Request(close) = read_jsonrpc_websocket(&mut ws).await else {
+            panic!("expected fs/close");
+        };
+        assert_eq!(close.method, FS_CLOSE_METHOD);
+        assert_eq!(close.params, Some(handle));
+        write_jsonrpc_websocket(
+            &mut ws,
+            JSONRPCMessage::Response(JSONRPCResponse {
+                id: close.id,
+                result: serde_json::json!({}),
+            }),
+        )
+        .await;
+        Ok(())
+    }
+
     #[test_case::test_case(false; "socket_closed")]
     #[test_case::test_case(true; "health_check_timed_out")]
     #[tokio::test]
@@ -2620,6 +3103,7 @@ mod tests {
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         );
@@ -2737,6 +3221,7 @@ mod tests {
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         );
@@ -2880,6 +3365,7 @@ mod tests {
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         );
@@ -2907,7 +3393,7 @@ mod tests {
         let client = LazyRemoteExecServerClient::new(
             ExecServerTransportParams::StdioCommand {
                 command: StdioExecServerCommand {
-                    program: "nova-missing-exec-server-for-test".to_string(),
+                    program: "codex-missing-exec-server-for-test".to_string(),
                     args: Vec::new(),
                     env: HashMap::new(),
                     cwd: None,
@@ -2979,10 +3465,22 @@ mod tests {
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         );
 
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(
+            client
+                .connection_observer
+                .set(Arc::new(move |_, outcome| {
+                    observed_tx
+                        .send(outcome)
+                        .expect("record connection outcome");
+                }))
+                .is_ok()
+        );
         let failed_startup = match client.get().await {
             Ok(_) => panic!("initial connection should fail"),
             Err(error) => error,
@@ -3007,6 +3505,14 @@ mod tests {
         replacement_initialized_rx
             .await
             .expect("server should observe replacement initialization");
+
+        assert_eq!(
+            std::iter::from_fn(|| observed_rx.try_recv().ok()).collect::<Vec<_>>(),
+            [
+                crate::ConnectionAttemptOutcome::Failure,
+                crate::ConnectionAttemptOutcome::Success
+            ],
+        );
 
         drop(first);
         drop(second);
@@ -3070,6 +3576,7 @@ mod tests {
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         );
@@ -3104,179 +3611,6 @@ mod tests {
             .expect("server should observe replacement initialization");
 
         drop(initial);
-        drop(replacement);
-        drop(client);
-        server.await.expect("server task should finish");
-    }
-
-    #[tokio::test]
-    async fn refresh_connects_fresh_session_and_retires_old_client() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let websocket_url = format!(
-            "ws://{}",
-            listener.local_addr().expect("listener should have address")
-        );
-        let (refreshed_tx, refreshed_rx) = oneshot::channel();
-        let (conn1_ready_tx, conn1_ready_rx) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let mut initial = accept_websocket(&listener).await;
-            complete_websocket_initialize(
-                &mut initial,
-                "session-one",
-                /*expected_resume_session_id*/ None,
-            )
-            .await;
-            conn1_ready_tx
-                .send(())
-                .expect("client should await the first session");
-
-            let mut replacement = accept_websocket(&listener).await;
-            // 刷新必须是全新会话：不带 resumeSessionId。
-            complete_websocket_initialize(
-                &mut replacement,
-                "session-two",
-                /*expected_resume_session_id*/ None,
-            )
-            .await;
-            // 刷新的探活：应答 environment/status。
-            let status = read_jsonrpc_websocket(&mut replacement).await;
-            let request = match status {
-                JSONRPCMessage::Request(request)
-                    if request.method == super::ENVIRONMENT_STATUS_METHOD =>
-                {
-                    request
-                }
-                other => panic!("expected environment status request, got {other:?}"),
-            };
-            write_jsonrpc_websocket(
-                &mut replacement,
-                JSONRPCMessage::Response(JSONRPCResponse {
-                    id: request.id,
-                    result: serde_json::json!({"status": "ready"}),
-                }),
-            )
-            .await;
-            refreshed_tx.send(()).expect("refresh should be observed");
-            timeout(Duration::from_secs(1), replacement.next())
-                .await
-                .expect("client should close after the test");
-        });
-        let client = LazyRemoteExecServerClient::new(
-            ExecServerTransportParams::WebSocketUrl {
-                websocket_url,
-                connect_timeout: Duration::from_secs(1),
-                initialize_timeout: Duration::from_secs(1),
-            },
-            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        );
-
-        let initial = client.get().await.expect("initial client should connect");
-        assert_eq!(initial.session_id().as_deref(), Some("session-one"));
-        conn1_ready_rx
-            .await
-            .expect("server should finish the first handshake");
-
-        client
-            .refresh_connection()
-            .await
-            .expect("refresh should succeed");
-        refreshed_rx.await.expect("server should observe the probe");
-
-        let replacement = client.get().await.expect("client after refresh");
-        assert_eq!(replacement.session_id().as_deref(), Some("session-two"));
-        assert!(!Arc::ptr_eq(&initial.inner, &replacement.inner));
-        let retired_error = initial
-            .environment_status()
-            .await
-            .expect_err("retired client should reject calls");
-        assert!(
-            retired_error.to_string().contains("replaced"),
-            "unexpected retired error: {retired_error}"
-        );
-
-        drop(replacement);
-        drop(client);
-        server.await.expect("server task should finish");
-    }
-
-    #[tokio::test]
-    async fn refresh_supersedes_a_stalled_initial_startup() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener should bind");
-        let websocket_url = format!(
-            "ws://{}",
-            listener.local_addr().expect("listener should have address")
-        );
-        let (serve_replacement_tx, serve_replacement_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            // 第一次连接：接受但不应答——启动握手停滞。
-            let stalled = accept_websocket(&listener).await;
-            serve_replacement_rx
-                .await
-                .expect("client should release the replacement");
-            drop(stalled);
-
-            let mut replacement = accept_websocket(&listener).await;
-            complete_websocket_initialize(
-                &mut replacement,
-                "session-two",
-                /*expected_resume_session_id*/ None,
-            )
-            .await;
-            let status = read_jsonrpc_websocket(&mut replacement).await;
-            let request = match status {
-                JSONRPCMessage::Request(request)
-                    if request.method == super::ENVIRONMENT_STATUS_METHOD =>
-                {
-                    request
-                }
-                other => panic!("expected environment status request, got {other:?}"),
-            };
-            write_jsonrpc_websocket(
-                &mut replacement,
-                JSONRPCMessage::Response(JSONRPCResponse {
-                    id: request.id,
-                    result: serde_json::json!({"status": "ready"}),
-                }),
-            )
-            .await;
-            timeout(Duration::from_secs(1), replacement.next())
-                .await
-                .expect("client should close after the test");
-        });
-        let client = LazyRemoteExecServerClient::new(
-            ExecServerTransportParams::WebSocketUrl {
-                websocket_url,
-                connect_timeout: Duration::from_secs(1),
-                initialize_timeout: Duration::from_secs(1),
-            },
-            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-        );
-
-        // 启动在停滞中，此时刷新应作废旧启动并连出新会话。
-        let client_for_startup = client.clone();
-        let stalled_startup = tokio::spawn(async move { client_for_startup.get().await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        serve_replacement_tx
-            .send(())
-            .expect("server should accept the stalled connection");
-        client
-            .refresh_connection()
-            .await
-            .expect("refresh should succeed");
-        let replacement = client.get().await.expect("client after refresh");
-        assert_eq!(replacement.session_id().as_deref(), Some("session-two"));
-        let stalled_result = stalled_startup
-            .await
-            .expect("stalled startup task should finish");
-        assert!(
-            stalled_result.is_err(),
-            "superseded startup should not install a client"
-        );
-
         drop(replacement);
         drop(client);
         server.await.expect("server task should finish");
@@ -3388,198 +3722,6 @@ mod tests {
         server.await.expect("server task should finish");
     }
 
-    use std::future::Future;
-    use tokio::io::DuplexStream;
-    use tokio::io::Lines;
-
-    use crate::protocol::ENVIRONMENT_INFO_METHOD;
-    use crate::protocol::EnvironmentInfo;
-
-    /// 同 `connect_with_fake_server`，但 initialize 响应可捎带 `environmentInfo`
-    /// （None = 模拟旧服务端，客户端取环境元数据须回退 environment/info 调用）。
-    async fn connect_with_fake_server_and_initialize_info<F, Fut>(
-        handle: F,
-        environment_info: Option<EnvironmentInfo>,
-    ) -> (ExecServerClient, tokio::task::JoinHandle<()>)
-    where
-        F: FnOnce(Lines<BufReader<DuplexStream>>, DuplexStream) -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send,
-    {
-        let (client_stdin, server_reader) = duplex(1 << 20);
-        let (mut server_writer, client_stdout) = duplex(1 << 20);
-        let server = tokio::spawn(async move {
-            let mut lines = BufReader::new(server_reader).lines();
-            let initialize = match read_jsonrpc_line(&mut lines).await {
-                JSONRPCMessage::Request(request) if request.method == INITIALIZE_METHOD => request,
-                other => panic!("expected initialize request, got {other:?}"),
-            };
-            write_jsonrpc_line(
-                &mut server_writer,
-                JSONRPCMessage::Response(JSONRPCResponse {
-                    id: initialize.id,
-                    result: serde_json::to_value(InitializeResponse {
-                        session_id: "fs-stream-test".to_string(),
-                        protocol_version: crate::protocol::PROTOCOL_VERSION.to_string(),
-                        environment_info,
-                    })
-                    .expect("initialize response should serialize"),
-                }),
-            )
-            .await;
-            match read_jsonrpc_line(&mut lines).await {
-                JSONRPCMessage::Notification(notification)
-                    if notification.method == INITIALIZED_METHOD => {}
-                other => panic!("expected initialized notification, got {other:?}"),
-            }
-            handle(lines, server_writer).await;
-        });
-        let client = ExecServerClient::connect(
-            JsonRpcConnection::from_stdio(
-                client_stdout,
-                client_stdin,
-                "fs-stream-test-client".to_string(),
-            ),
-            ExecServerClientConnectOptions::default(),
-        )
-        .await
-        .expect("client should connect");
-        (client, server)
-    }
-
-    /// environment_info 缓存：initialize 捎带时零额外请求；旧服务端未捎带时
-    /// 首个调用回退一次 environment/info，此后（含 clone 出的客户端）都读缓存。
-    #[test_case::test_case(Some(EnvironmentInfo::local()); "from_initialize")]
-    #[test_case::test_case(None; "legacy_server")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn environment_info_is_cached(initial_environment_info: Option<EnvironmentInfo>) {
-        let expected_info = initial_environment_info
-            .clone()
-            .unwrap_or_else(EnvironmentInfo::local);
-        let fallback_info = expected_info.clone();
-        let legacy_server = initial_environment_info.is_none();
-        let (client, server) = connect_with_fake_server_and_initialize_info(
-            move |mut lines, mut server_writer| async move {
-                // 旧服务端形态：客户端缓存未命中，应恰好发来一次 environment/info
-                if legacy_server {
-                    let request = match read_jsonrpc_line(&mut lines).await {
-                        JSONRPCMessage::Request(request)
-                            if request.method == ENVIRONMENT_INFO_METHOD =>
-                        {
-                            request
-                        }
-                        other => panic!("expected environment/info request, got {other:?}"),
-                    };
-                    write_jsonrpc_line(
-                        &mut server_writer,
-                        JSONRPCMessage::Response(JSONRPCResponse {
-                            id: request.id,
-                            result: serde_json::to_value(fallback_info)
-                                .expect("environment info should serialize"),
-                        }),
-                    )
-                    .await;
-                }
-                // 捎带形态：不读任何后续报文直接收尾（连接随任务结束断开）——
-                // 客户端若再发 environment/info 将无人应答，调用必然超时失败
-            },
-            initial_environment_info,
-        )
-        .await;
-
-        let info = client
-            .environment_info()
-            .await
-            .expect("environment info should come from cache or one fallback call");
-        assert_eq!(info, expected_info);
-        server.await.expect("server task should finish");
-        // 服务端已断开：clone 出的客户端仍须由共享缓存直接应答
-        let cached = client
-            .clone()
-            .environment_info()
-            .await
-            .expect("cached environment info should survive server shutdown");
-        assert_eq!(cached, expected_info);
-    }
-
-    use super::ExecServerError;
-
-    /// initialize 响应的 protocolVersion 可由测试自定义（None = 线上省略
-    /// 该字段，模拟旧服务端）。返回客户端的连接结果与服务端任务句柄。
-    async fn connect_with_protocol_version(
-        protocol_version: Option<&str>,
-    ) -> Result<(ExecServerClient, tokio::task::JoinHandle<()>), ExecServerError> {
-        let (client_stdin, server_reader) = duplex(1 << 20);
-        let (mut server_writer, client_stdout) = duplex(1 << 20);
-        let protocol_version = protocol_version.map(str::to_string);
-        let server = tokio::spawn(async move {
-            let mut lines = BufReader::new(server_reader).lines();
-            let initialize = match read_jsonrpc_line(&mut lines).await {
-                JSONRPCMessage::Request(request) if request.method == INITIALIZE_METHOD => request,
-                other => panic!("expected initialize request, got {other:?}"),
-            };
-            let mut result = serde_json::json!({ "sessionId": "version-test" });
-            if let Some(protocol_version) = protocol_version {
-                result["protocolVersion"] = serde_json::Value::String(protocol_version);
-            }
-            write_jsonrpc_line(
-                &mut server_writer,
-                JSONRPCMessage::Response(JSONRPCResponse {
-                    id: initialize.id,
-                    result,
-                }),
-            )
-            .await;
-            // 握手的下一帧只为等客户端收尾：接受时读出 initialized，拒连时
-            // 客户端断开（EOF）。不用 read_jsonrpc_line——其 EOF 即 panic。
-            let _ = timeout(Duration::from_secs(1), lines.next_line()).await;
-        });
-        ExecServerClient::connect(
-            JsonRpcConnection::from_stdio(
-                client_stdout,
-                client_stdin,
-                "version-test-client".to_string(),
-            ),
-            ExecServerClientConnectOptions::default(),
-        )
-        .await
-        .map(|client| (client, server))
-    }
-
-    /// 协议版本 major 匹配（对位 py SDK `_check_protocol_version` 与
-    /// PROTOCOL.md 版本协商节）：major 不等即拒绝连接。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn initialize_rejects_incompatible_protocol_major() {
-        let error = connect_with_protocol_version(Some("0.9"))
-            .await
-            .map(drop)
-            .expect_err("major mismatch must reject the connection");
-        assert!(
-            matches!(&error, ExecServerError::Protocol(_)),
-            "unexpected error: {error}"
-        );
-        assert!(
-            error.to_string().contains("0.9"),
-            "error should name the server version: {error}"
-        );
-    }
-
-    /// 同一 major 的 minor 差放行（协议 minor 只增不减）；旧服务端线上省略
-    /// protocolVersion（serde 缺省空串）放行兼容。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn initialize_accepts_matching_major_and_legacy_servers() {
-        let (client, server) = connect_with_protocol_version(Some("2.99"))
-            .await
-            .expect("same major must connect");
-        // 服务端先读到 initialized 再收尾（先于客户端 drop，避免 EOF 竞态）
-        server.await.expect("server task should finish");
-        drop(client);
-
-        let (client, server) = connect_with_protocol_version(None)
-            .await
-            .expect("legacy server without protocolVersion must connect");
-        server.await.expect("server task should finish");
-        drop(client);
-    }
-
+    mod config_timeout_tests;
     mod network_policy_tests;
 }

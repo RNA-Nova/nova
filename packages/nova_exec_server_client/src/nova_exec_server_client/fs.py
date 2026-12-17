@@ -17,6 +17,7 @@ from nova_exec_protocol import (
     FS_COPY,
     FS_CREATE_DIRECTORY,
     FS_GET_METADATA,
+    FS_GET_METADATA_BATCH,
     FS_OPEN,
     FS_READ_BLOCK,
     FS_READ_DIRECTORY,
@@ -28,12 +29,15 @@ from nova_exec_protocol import (
     DirEntry,
     EnvironmentInfo,
     FileMetadata,
+    JsonRpcError,
     FileSystemSandboxContext,
     FsCanonicalizeParams,
     FsCanonicalizeResponse,
     FsCloseParams,
     FsCopyParams,
     FsCreateDirectoryParams,
+    FsGetMetadataBatchParams,
+    FsGetMetadataBatchResponse,
     FsGetMetadataParams,
     FsOpenMode,
     FsOpenParams,
@@ -611,6 +615,26 @@ class FileSystemManager:
             **_signal_kwarg(signal),
         )
         return FileMetadata.model_validate(result)
+
+    async def metadata_batch(
+        self,
+        paths: list[str],
+        follow_symlinks: bool | None = None,
+        *,
+        sandbox: FileSystemSandboxContext | None = None,
+        signal: AbortSignal | None = None,
+    ) -> list[FileMetadata | JsonRpcError]:
+        """批量读取元数据，按请求顺序保留每个路径的独立成功或错误结果。"""
+        params = FsGetMetadataBatchParams(
+            paths=paths, followSymlinks=follow_symlinks, sandbox=_sandbox_wire(sandbox)
+        )
+        result = await self._transport.send_request(
+            FS_GET_METADATA_BATCH,
+            params.model_dump(by_alias=True, exclude_none=True),
+            **_signal_kwarg(signal),
+        )
+        response = FsGetMetadataBatchResponse.model_validate(result)
+        return response.results
 
     async def canonicalize(
         self,

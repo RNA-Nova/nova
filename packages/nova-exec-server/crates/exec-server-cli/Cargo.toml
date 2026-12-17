@@ -52,6 +52,7 @@ futures = { workspace = true }
 http = { workspace = true }
 jsonwebtoken = { workspace = true }
 nova-exec-server-utils-cargo-bin = { workspace = true }
+nova-exec-server-utils-process = { workspace = true }
 sha2 = { workspace = true }
 tokio-tungstenite = { workspace = true }
 url = { workspace = true }

@@ -1,5 +1,3 @@
-//! （对位 codex 39f4277087 `linux-sandbox/src/wslg.rs` 全文；
-//! `codex_protocol::error::CodexErr` → `nova_exec_server_protocol_core::error::ExecErr`）
 //! Identify WSLg's duplicate root without relying on filtered environment variables
 //! or kernel branding. An unrelated directory at the same path is left untouched.
 //! Explicit alias paths are rejected before building the restricted filesystem.

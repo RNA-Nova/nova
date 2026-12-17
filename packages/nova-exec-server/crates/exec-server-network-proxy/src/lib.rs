@@ -45,18 +45,25 @@ mod remote_config;
 mod request_cancellation;
 mod responses;
 mod runtime;
+mod socket_path;
 mod socks5;
 mod state;
 #[cfg(target_os = "macos")]
 mod system_dns;
+mod tcp_upstream;
 mod upstream;
 
 pub use attribution::write_attribution_frame;
 pub use config::host_and_port_from_network_addr;
 pub use config::managed_proxy_ports;
+pub use domain_matcher::canonical_allow_pattern;
+pub use domain_matcher::canonical_deny_pattern;
+pub use domain_matcher::canonical_review_pattern;
 pub use environment_policy::EnvironmentNetworkPolicy;
 pub use network_policy::NetworkPolicyAuditEvent;
 pub use network_policy::NetworkPolicyAuditObserver;
+pub use nova_exec_server_utils_path_uri::Platform;
+pub use policy::is_non_public_ip;
 pub use policy::normalize_host;
 pub use process_log_metadata::ExecutorLogIdentity;
 pub use process_log_metadata::NetworkProxyProcessLogMetadata;
@@ -96,6 +103,7 @@ pub use state::NetworkProxyConstraints;
 pub use state::PartialNetworkProxyConfig;
 pub use state::build_config_state;
 pub use state::validate_policy_against_constraints;
+pub use tcp_upstream::TcpUpstreamProxy;
 
 use reasons::REASON_POLICY_DENIED;
 use serde::Deserialize;
@@ -108,6 +116,9 @@ use std::sync::Arc;
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedNetworkSandboxContext {
+    /// 将托管 Linux 沙箱的出站 TCP 经 SOCKS5 代理路由。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_tcp: bool,
     /// Loopback proxy ports that sandboxed commands may connect to.
     #[serde(default)]
     pub loopback_ports: Vec<u16>,
@@ -154,6 +165,7 @@ pub struct NetworkDomainPermissionEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NetworkDomainPermission {
+    None,
     Allow,
     Deny,
 }
@@ -240,6 +252,9 @@ pub struct NetworkProxyConfig {
     pub enabled: bool,
     #[serde(default)]
     pub enable_socks5: bool,
+    /// 将托管 Linux 沙箱的出站 TCP 经 SOCKS5 代理路由。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_tcp: bool,
     #[serde(default)]
     pub enable_socks5_udp: bool,
     #[serde(default)]
@@ -254,6 +269,9 @@ pub struct NetworkProxyConfig {
     pub mode: NetworkMode,
     #[serde(default)]
     pub domains: Option<NetworkDomainPermissions>,
+    /// 需要走审批的托管主机选择器；直接代理配置不能修改。
+    #[serde(skip)]
+    pub review_domains: Vec<String>,
     #[serde(default)]
     pub unix_sockets: Option<NetworkUnixSocketPermissions>,
     /// Omission is resolved for the selected sandbox; ordinary proxy execution defaults to false.
@@ -327,11 +345,15 @@ impl RemoteNetworkProxyLaunchConfig {
 pub struct RemoteNetworkProxyConfig {
     pub enabled: bool,
     pub enable_socks5: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent_tcp: bool,
     pub enable_socks5_udp: bool,
     pub allow_upstream_proxy: bool,
     pub dangerously_allow_all_unix_sockets: bool,
     pub mode: NetworkMode,
     pub domains: Option<NetworkDomainPermissions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_domains: Vec<String>,
     pub unix_sockets: Option<NetworkUnixSocketPermissions>,
     pub allow_local_binding: bool,
 }
@@ -349,6 +371,7 @@ impl RemoteNetworkProxyConfig {
         Ok(Self {
             enabled: config.enabled,
             enable_socks5: config.enable_socks5,
+            transparent_tcp: config.transparent_tcp,
             enable_socks5_udp: config.enable_socks5_udp,
             allow_upstream_proxy: config.allow_upstream_proxy,
             dangerously_allow_all_unix_sockets: config
@@ -356,6 +379,7 @@ impl RemoteNetworkProxyConfig {
                 .unwrap_or(false),
             mode: config.mode,
             domains: config.domains.clone(),
+            review_domains: config.review_domains.clone(),
             unix_sockets: config.unix_sockets.clone(),
             allow_local_binding: config.allow_local_binding(),
         })
@@ -431,6 +455,8 @@ pub struct NetworkPolicyRequest {
     pub command: Option<String>,
     pub exec_policy_hint: Option<String>,
     pub execution_id: Option<String>,
+    /// Controller-owned cause, published before an abandoned decision future is dropped.
+    pub cancellation: Option<NetworkRequestCancellation>,
 }
 
 /// 网络策略请求参数
@@ -468,6 +494,7 @@ impl NetworkPolicyRequest {
             command,
             exec_policy_hint,
             execution_id: None,
+            cancellation: None,
         }
     }
 }
@@ -559,6 +586,23 @@ pub const CUSTOM_CA_ENV_KEYS: &[&str] = &[
 /// 裁点：MITM 面第一期未移植，不存在任何托管 bundle，恒为 false。
 pub fn is_managed_mitm_ca_trust_bundle_path(_path: &str) -> bool {
     false
+}
+
+/// Find a generated CA in an environment prepared for a managed route on this host.
+///
+/// 与上游共用查找顺序；当前 MITM 裁点使路径校验始终拒绝，因此不会返回 bundle。
+pub fn managed_mitm_ca_from_env(
+    env: &std::collections::HashMap<String, String>,
+) -> Option<nova_exec_server_utils_absolute_path::AbsolutePathBuf> {
+    CUSTOM_CA_ENV_KEYS
+        .iter()
+        .filter_map(|key| env.get(*key))
+        .find_map(|path| {
+            if !is_managed_mitm_ca_trust_bundle_path(path) {
+                return None;
+            }
+            nova_exec_server_utils_absolute_path::AbsolutePathBuf::from_absolute_path(path).ok()
+        })
 }
 
 /// 环境特定的管理网络设置

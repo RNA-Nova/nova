@@ -1,8 +1,6 @@
 //! Construct bounded tags from policies, dependency facts, and checker results, and emit metrics.
 //! This module does not discover dependencies, inspect files, prepare policies, or run checks.
 //! Without a metrics client, emission is a no-op; callers still run the checks.
-//! （对位 codex c2eb1f42a0 `sandbox_integrity/telemetry.rs`；指标名按本 crate
-//! telemetry.rs 的 codex.* → exec_server_*（计数加 _total）惯例改名）
 
 use super::dependencies::DependencyTarget;
 use nova_exec_server_otel::MetricsClient;
@@ -13,13 +11,6 @@ use nova_exec_server_sandboxing::IntegrityFinding;
 use std::fs;
 use std::io;
 use std::time::Duration;
-
-/// 对位 codex `codex.sandbox_integrity.duration_ms`。
-const DURATION_METRIC: &str = "exec_server_sandbox_integrity_duration_ms";
-/// 对位 codex `codex.sandbox_integrity.preparation_ms`。
-const PREPARATION_METRIC: &str = "exec_server_sandbox_integrity_preparation_ms";
-/// 对位 codex `codex.sandbox_integrity.check`（计数器，按 nova 惯例加 _total）。
-const CHECK_METRIC: &str = "exec_server_sandbox_integrity_check_total";
 
 pub(super) struct IntegrityMetrics<'a> {
     client: Option<&'a MetricsClient>,
@@ -46,7 +37,9 @@ impl<'a> IntegrityMetrics<'a> {
     }
 
     pub(super) fn start_timer(&self) -> Option<Timer> {
-        self.client?.start_timer(DURATION_METRIC, &self.tags).ok()
+        self.client?
+            .start_timer("exec_server_sandbox_integrity_duration_ms", &self.tags)
+            .ok()
     }
 
     pub(super) fn record_preparation(&self, duration: Duration, succeeded: bool) {
@@ -54,7 +47,7 @@ impl<'a> IntegrityMetrics<'a> {
             return;
         };
         let _ = client.record_duration(
-            PREPARATION_METRIC,
+            "exec_server_sandbox_integrity_preparation_ms",
             duration,
             &[
                 self.tags[0],
@@ -101,7 +94,7 @@ impl<'a> IntegrityMetrics<'a> {
         });
         let hard_links = target.and_then(|target| multiple_hard_links(&target.metadata));
         let _ = client.counter(
-            CHECK_METRIC,
+            "exec_server_sandbox_integrity_check_total",
             /*inc*/ 1,
             &[
                 self.tags[0],

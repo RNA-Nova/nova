@@ -121,6 +121,46 @@ where
 }
 
 impl ExecServerHarness {
+    // 对位上游 ExecServerHarness::start/start_with_stderr：从任意 Command
+    // 启动 harness（安装布局测试需要指向拷贝后的可执行文件，而非默认测试
+    // 二进制）。NOVA_EXEC_SERVER_HOME 未显式设置时才补临时目录。
+    #[allow(dead_code)]
+    pub(crate) async fn start(command: Command) -> anyhow::Result<Self> {
+        Self::start_with_stderr(command, Stdio::inherit()).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn start_with_stderr(
+        mut command: Command,
+        stderr: Stdio,
+    ) -> anyhow::Result<Self> {
+        let helper_paths = test_executor_helper_paths()?;
+        let nova_exec_server_home = TempDir::new()?;
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped());
+        command.stderr(stderr);
+        command.kill_on_drop(true);
+        if !command
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == "NOVA_EXEC_SERVER_HOME" && value.is_some())
+        {
+            command.env("NOVA_EXEC_SERVER_HOME", nova_exec_server_home.path());
+        }
+        let mut child = command.spawn()?;
+
+        let websocket_url = read_listen_url_from_stdout(&mut child).await?;
+        let (websocket, _) = connect_websocket_when_ready(&websocket_url).await?;
+        Ok(Self {
+            nova_exec_server_home,
+            _helper_paths: helper_paths,
+            child,
+            websocket_url,
+            websocket,
+            next_request_id: 1,
+        })
+    }
+
     pub(crate) fn nova_exec_server_home(&self) -> &std::path::Path {
         self.nova_exec_server_home.path()
     }

@@ -1,6 +1,3 @@
-// 重定向凭证剥离/日志净化的覆盖测试。
-// 注意：本文件的时限统一放宽为 10s（原 2s）——CI runner 负载高时 2s 内
-// TCP 连接未到达监听端会 panic/超时，属时序敏感的既有 flaky，与语义无关。
 use super::*;
 use crate::HttpTransport;
 use crate::Request;
@@ -157,7 +154,7 @@ async fn route_aware_pool_strips_credentials_on_cross_origin_redirect() {
     );
 
     let response = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(2),
         pool.get(&initial_url)
             .header(AUTHORIZATION, "Bearer origin-secret")
             .header(COOKIE, "session=origin-secret")
@@ -200,7 +197,7 @@ async fn route_aware_pool_retains_credentials_for_same_origin_and_route() {
     );
 
     let response = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(2),
         pool.get(initial_url)
             .header(AUTHORIZATION, "Bearer origin-secret")
             .header(COOKIE, "session=origin-secret")
@@ -224,7 +221,7 @@ async fn route_aware_pool_retains_credentials_for_same_origin_and_route() {
 
 #[tokio::test]
 async fn route_aware_pool_sanitizes_redirected_failure_logs() {
-    const SUBPROCESS_ENV_VAR: &str = "NOVA_EXEC_SERVER_HTTP_CLIENT_REDIRECT_FAILURE_LOG_TEST";
+    const SUBPROCESS_ENV_VAR: &str = "NOVA_HTTP_CLIENT_REDIRECT_FAILURE_LOG_TEST";
     if std::env::var_os(SUBPROCESS_ENV_VAR).is_none() {
         // Bazel runs unit tests in one process. Isolate the tracing subscriber and callsite
         // cache from other tests that install different subscribers while requests are in flight.
@@ -259,11 +256,11 @@ async fn route_aware_pool_sanitizes_redirected_failure_logs() {
             })
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target("nova_exec_server_http_client", tracing::Level::TRACE),
+                    .with_target("nova_http_client", tracing::Level::TRACE),
             ),
     );
     let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::debug!(target: "nova_exec_server_http_client", "log capture sentinel");
+    tracing::debug!(target: "nova_http_client", "log capture sentinel");
 
     let (enabled_failure_addr, enabled_failure_thread) = spawn_failing_listener();
     let enabled_target_url =
@@ -280,7 +277,7 @@ async fn route_aware_pool_sanitizes_redirected_failure_logs() {
 
     let error = enabled_pool
         .get(&enabled_initial_url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(2))
         .send()
         .await
         .expect_err("redirect target should fail");
@@ -308,7 +305,7 @@ async fn route_aware_pool_sanitizes_redirected_failure_logs() {
 
     disabled_pool
         .get(&disabled_initial_url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(2))
         .send()
         .await
         .expect_err("redirect target should fail");
@@ -364,7 +361,7 @@ fn spawn_failing_listener() -> (std::net::SocketAddr, std::thread::JoinHandle<()
         .set_nonblocking(true)
         .expect("failing listener should become nonblocking");
     let thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(2);
         let (mut stream, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -378,12 +375,12 @@ fn spawn_failing_listener() -> (std::net::SocketAddr, std::thread::JoinHandle<()
                 Err(error) => panic!("failing listener should accept: {error}"),
             }
         };
-        // macOS 的 accept 会继承 listener 的 O_NONBLOCK（Linux 不继承）：显式回到阻塞模式
+        // Accepted sockets inherit the listener's nonblocking mode on macOS.
         stream
             .set_nonblocking(false)
             .expect("failing stream should become blocking");
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("failing stream should get a read timeout");
         read_http_message(&mut stream);
     });

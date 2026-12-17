@@ -1,4 +1,4 @@
-//! no-follow 语义的 unix 行为测试（对齐 codex exec-server tests/file_system_unix.rs
+//! no-follow 语义的 unix 行为测试（对位 codex 3d86e43b07 `exec-server/tests/file_system_unix.rs`
 //! 的 local 变体）：经 `LocalFileSystem::unsandboxed()` 走完整 options 穿透链，
 //! 符号链接在任意路径组件出现即报错，直读/直写真实文件不受影响。
 

@@ -1,12 +1,8 @@
 //! Best-effort, numeric service-stop evidence. Core exports it only when SCM says stopped.
 //! Missing/older records stay unknown; no event-log text or user data is collected.
-//! （对位 codex c542fb93ef `windows-sandbox-rs/src/service_diagnostics.rs`；
-//! nova 适配：codex_otel→nova_exec_server_otel、指标名/注册表值名 Codex→Nova、
-//! windows-sys 0.52 的 SC_HANDLE 自 Win32::Security 进、HKEY 为 isize 空句柄写作 0）
 
 use std::mem::size_of_val;
 use std::ptr;
-use windows_sys::Win32::Security::SC_HANDLE;
 use windows_sys::Win32::System::Registry as registry;
 use windows_sys::Win32::System::Services as services;
 use windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS;
@@ -32,7 +28,7 @@ impl ServiceStopReason {
         };
         let key = crate::to_wide(format!(r"SYSTEM\CurrentControlSet\Services\{service_name}"));
         let value = ((self as u64) << 32) | u64::from(hresult);
-        let mut handle = 0;
+        let mut handle = ptr::null_mut();
         unsafe {
             // Do not recreate a service key that Windows is uninstalling.
             if registry::RegOpenKeyExW(
@@ -58,7 +54,7 @@ impl ServiceStopReason {
     }
 }
 
-pub(crate) fn record_stopped(status: &SERVICE_STATUS_PROCESS, service: SC_HANDLE) {
+pub(crate) fn record_stopped(status: &SERVICE_STATUS_PROCESS, service: services::SC_HANDLE) {
     let Some(metrics) = nova_exec_server_otel::global() else {
         return;
     };

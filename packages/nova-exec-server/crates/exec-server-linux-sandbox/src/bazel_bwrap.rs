@@ -1,5 +1,3 @@
-// 对位 codex d9960e12bb：bazel 候选解析改为显式 cwd + env 闭包参数
-// （完整性后端以命令的显式环境运行，不读进程环境）
 use std::ffi::OsString;
 #[cfg(debug_assertions)]
 use std::fs::File;

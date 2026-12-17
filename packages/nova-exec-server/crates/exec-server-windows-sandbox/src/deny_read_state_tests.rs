@@ -1,5 +1,4 @@
 //! Exercises recovery and its file-safety boundaries on real Windows files.
-// 对位 codex de3721a7be：整文件移植（nova 此前无此文件）
 
 use super::*;
 use crate::token::LocalSid;
@@ -324,8 +323,6 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
     unsafe { crate::acl::add_deny_read_ace(&historical, sid.as_ptr()) }?;
 
     for desired in [&first, &first, &second, &second] {
-        let expected =
-            crate::deny_read_acl::plan_deny_read_acl_paths(std::slice::from_ref(desired))?;
         let applied = unsafe {
             sync_persistent_deny_read_acls(
                 temp.path(),
@@ -334,11 +331,11 @@ fn recovered_bookkeeping_tracks_repeated_calls_and_a_later_profile_change() -> R
                 sid.as_ptr(),
             )
         }?;
-        assert_eq!(applied, expected);
+        assert_eq!(applied, vec![desired.clone()]);
         let state = load_state(&path)?;
         assert_eq!(
             state.principals,
-            BTreeMap::from([(sid_string.to_owned(), expected)])
+            BTreeMap::from([(sid_string.to_owned(), vec![desired.clone()])])
         );
     }
     // Recovery must preserve both unknown historical denies and the current profile.

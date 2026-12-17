@@ -1,8 +1,12 @@
+use url::Host;
+use url::Url;
+
 mod client;
 mod client_builder;
 mod client_tls;
 mod custom_ca;
 mod error;
+mod native_roots;
 mod network_policy;
 mod outbound_proxy;
 mod request;
@@ -67,6 +71,46 @@ pub use crate::transport::ByteStream;
 pub use crate::transport::HttpTransport;
 pub use crate::transport::ReqwestTransport;
 pub use crate::transport::StreamResponse;
+pub use crate::transport::bounded_response_bytes;
+
+#[cfg(windows)]
+mod windows_proxy_auth;
+
+#[cfg(windows)]
+pub use crate::windows_proxy_auth::WindowsProxyTls;
+#[cfg(windows)]
+pub use crate::windows_proxy_auth::connect_windows_proxy;
+
+/// Validates HTTPS or loopback HTTP endpoints, rejecting userinfo and fragments.
+/// Errors identify the caller-supplied field without including the URL.
+pub fn validate_endpoint_url(value: &str, field: &str) -> Result<Url, String> {
+    let url = Url::parse(value).map_err(|_| format!("invalid {field} URL"))?;
+    let loopback = match url.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(host)) => host.is_loopback(),
+        Some(Host::Ipv6(host)) => host.is_loopback(),
+        None => false,
+    };
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+    {
+        return Err(format!(
+            "{field} must use HTTPS (or loopback HTTP), without userinfo or a fragment"
+        ));
+    }
+    Ok(url)
+}
+
+/// Validates a credential-bearing HTTPS endpoint without including the URL in errors.
+pub fn validate_https_endpoint_url(value: &str, field: &str) -> Result<Url, String> {
+    validate_endpoint_url(value, field)
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .ok_or_else(|| format!("{field} URLs must use HTTPS without userinfo or fragments"))
+}
 
 // 裁点（对位 codex 39f4277087）：锚点的 chatgpt_cloudflare_cookies / chatgpt_hosts /
 // windows_tls 模块不镜像——ChatGPT 亲和按 nova 纯度边界移除，windows_tls 属

@@ -83,6 +83,19 @@ impl ConnectionTransport {
     }
 }
 
+pub(crate) fn record_recovery_retention_expired(reason: &str, retention: Duration) {
+    // 对位 codex 0.172 telemetry.rs record_recovery_retention_expired：
+    // 会话/RPC 输出恢复保留窗过期事件（log_only 通道）。
+    tracing::event!(
+        target: "nova_exec_server_otel.log_only",
+        parent: None,
+        tracing::Level::INFO,
+        event.name = "nova.exec_server.recovery_retention_expired",
+        reason,
+        retention_limit_ms = retention.as_millis() as u64,
+    );
+}
+
 #[derive(Clone, Default)]
 pub struct ExecServerTelemetry {
     inner: Option<Arc<ExecServerTelemetryInner>>,
@@ -95,6 +108,9 @@ struct ExecServerTelemetryInner {
 
 #[derive(Default)]
 struct ActiveCounts {
+    // 对位 codex 0.172：Relay 独立计数（此前并入 websocket_connections，
+    // transport=relay 的 gauge 从未注册）。
+    relay_connections: i64,
     stdio_connections: i64,
     websocket_connections: i64,
     processes: i64,
@@ -103,10 +119,9 @@ struct ActiveCounts {
 impl ActiveCounts {
     fn connections(&self, transport: ConnectionTransport) -> i64 {
         match transport {
+            ConnectionTransport::Relay => self.relay_connections,
             ConnectionTransport::Stdio => self.stdio_connections,
-            ConnectionTransport::WebSocket | ConnectionTransport::Relay => {
-                self.websocket_connections
-            }
+            ConnectionTransport::WebSocket => self.websocket_connections,
         }
     }
 }
@@ -370,10 +385,9 @@ impl ExecServerTelemetryInner {
     fn adjust_connection_count(&self, transport: ConnectionTransport, delta: i64) {
         let mut active = self.active_counts();
         let count = match transport {
+            ConnectionTransport::Relay => &mut active.relay_connections,
             ConnectionTransport::Stdio => &mut active.stdio_connections,
-            ConnectionTransport::WebSocket | ConnectionTransport::Relay => {
-                &mut active.websocket_connections
-            }
+            ConnectionTransport::WebSocket => &mut active.websocket_connections,
         };
         *count += delta;
     }
@@ -405,7 +419,11 @@ impl ExecServerTelemetryInner {
 }
 
 fn register_active_gauges(metrics: &MetricsClient, active: &Arc<Mutex<ActiveCounts>>) {
-    for transport in [ConnectionTransport::Stdio, ConnectionTransport::WebSocket] {
+    for transport in [
+        ConnectionTransport::Relay,
+        ConnectionTransport::Stdio,
+        ConnectionTransport::WebSocket,
+    ] {
         register_active_gauge(
             metrics,
             active,

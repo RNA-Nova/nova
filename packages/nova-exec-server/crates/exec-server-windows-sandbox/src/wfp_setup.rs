@@ -1,11 +1,13 @@
 use crate::install_wfp_filters_for_account;
 use crate::setup_error::sanitize_setup_metric_tag_value;
 use anyhow::Result;
+use nova_exec_server_otel::OtelExporter;
 use nova_exec_server_otel::OtelProvider;
+use nova_exec_server_otel::OtelSettings;
 use nova_exec_server_otel::StatsigMetricsSettings;
+use std::collections::BTreeMap;
 use std::path::Path;
 
-#[allow(dead_code)] // Statsig 出口未移植后暂无引用
 const WFP_SETUP_SERVICE_NAME: &str = "nova-windows-sandbox-setup";
 const WFP_SETUP_SUCCESS_METRIC: &str = "nova.windows_sandbox.wfp_setup_success";
 const WFP_SETUP_FAILURE_METRIC: &str = "nova.windows_sandbox.wfp_setup_failure";
@@ -37,14 +39,31 @@ fn build_wfp_metrics_provider(
     sandbox_home: &Path,
     otel: Option<&StatsigMetricsSettings>,
 ) -> Result<Option<OtelProvider>> {
-    let Some(_otel) = otel else {
+    let Some(otel) = otel else {
         return Ok(None);
     };
-    let _ = sandbox_home;
-    // nova 侧未移植 codex 的 Statsig 出口（无 OtelExporter::Statsig 与
-    // OtelSettings.http_client_factory）；保留 StatsigMetricsSettings 传输
-    // 链路，WFP setup 指标发送在此为空转。
-    Ok(None)
+    // The setup helper cannot call nova-core's OTEL builder because core
+    // depends on this crate, so the parent process passes only the resolved
+    // Statsig environment in the elevation payload. Other exporters are
+    // intentionally omitted from this helper path.
+    OtelProvider::try_new(&OtelSettings {
+        headers_helper: None,
+        http_client_factory: nova_exec_server_http_client::HttpClientFactory::new(
+            nova_exec_server_http_client::OutboundProxyPolicy::ReqwestDefault,
+        ),
+        environment: otel.environment.clone(),
+        service_name: WFP_SETUP_SERVICE_NAME.to_string(),
+        service_version: env!("CARGO_PKG_VERSION").to_string(),
+        executor_home: sandbox_home.to_path_buf(),
+        exporter: OtelExporter::None,
+        trace_exporter: OtelExporter::None,
+        // Statsig 出口不属于 Nova；保留环境传输形状，但此辅助进程不安装内置指标出口。
+        metrics_exporter: OtelExporter::None,
+        runtime_metrics: false,
+        span_attributes: BTreeMap::new(),
+        tracestate: BTreeMap::new(),
+    })
+    .map_err(|err| anyhow::anyhow!("failed to initialize WFP setup metrics provider: {err}"))
 }
 
 fn emit_wfp_setup_metric(

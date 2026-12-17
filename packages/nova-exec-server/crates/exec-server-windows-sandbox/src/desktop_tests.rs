@@ -98,7 +98,7 @@ fn shared_desktop_reuses_only_equivalent_permissions() -> Result<()> {
     for path in [&workspace, &readable, &writable] {
         std::fs::create_dir(path)?;
     }
-    let sandbox_home = temp.path().join("sandbox-home");
+    let sandbox_home = temp.path().join("nova-home");
     let permissions = workspace_permissions(&workspace)?;
     let env = HashMap::new();
     let account = current_account_name()?;
@@ -186,7 +186,7 @@ fn legacy_desktop_reuses_only_equivalent_permissions() -> Result<()> {
     let temp = TempDir::new()?;
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace)?;
-    let sandbox_home = temp.path().join("sandbox-home");
+    let sandbox_home = temp.path().join("nova-home");
     let permissions = workspace_permissions(&workspace)?;
     let env = HashMap::new();
     let security = prepare_legacy_session_security(
@@ -222,7 +222,7 @@ fn current_account_name() -> Result<String> {
     // Bazel does not provide USERDOMAIN or USERNAME in the test environment.
     let mut account = [0; (DNLEN + UNLEN + 2) as usize];
     let mut length = account.len() as u32;
-    if unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut length) } == 0 {
+    if !unsafe { GetUserNameExW(NameSamCompatible, account.as_mut_ptr(), &mut length) } {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(String::from_utf16(&account[..length as usize])?)

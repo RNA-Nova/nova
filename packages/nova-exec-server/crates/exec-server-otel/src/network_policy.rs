@@ -1,9 +1,10 @@
 //! OTLP SDK transports remain disabled under application destination restrictions.
 //! Export futures are revocable, including HTTP exporters driven from SDK worker threads.
-//! （对位 codex `otel/src/network_policy.rs`）
+use crate::headers_helper::HeadersHelper;
+use std::sync::Arc;
 
 use bytes::Bytes;
-use nova_exec_server_http_client::NetworkPolicyDenied;
+use nova_exec_server_http_client::NetworkPolicy;
 use opentelemetry_http::HttpError;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkError;
@@ -22,10 +23,10 @@ use std::time::Duration;
 #[derive(Debug)]
 pub(crate) struct PolicyExporter<E> {
     pub(crate) exporter: E,
-    pub(crate) policy: nova_exec_server_http_client::NetworkPolicy,
+    pub(crate) policy: NetworkPolicy,
 }
 
-fn denied(error: NetworkPolicyDenied) -> OTelSdkError {
+fn denied(error: nova_exec_server_http_client::NetworkPolicyDenied) -> OTelSdkError {
     OTelSdkError::InternalFailure(error.to_string())
 }
 
@@ -80,6 +81,7 @@ impl<E: PushMetricExporter> PushMetricExporter for PolicyExporter<E> {
 /// Keeps blocking SDK worker threads from performing uncancellable HTTP I/O.
 #[derive(Debug)]
 pub(crate) struct RuntimeHttpClient {
+    pub(crate) headers_helper: Option<Arc<HeadersHelper>>,
     pub(crate) client: nova_exec_server_http_client::HttpClient,
     pub(crate) timeout: Duration,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -97,10 +99,16 @@ impl opentelemetry_http::HttpClient for RuntimeHttpClient {
         Box::pin(async move {
             let client = self.client.clone();
             let timeout = self.timeout;
+            let headers_helper = self.headers_helper.clone();
             let mut requests = tokio::task::JoinSet::new();
             requests.spawn_on(
                 async move {
-                    let (parts, body) = request.into_parts();
+                    let (mut parts, body) = request.into_parts();
+                    if let Some(helper) = &headers_helper {
+                        // HeaderMap replaces names case-insensitively. Each export starts
+                        // from the static headers, so removed helper keys do not linger.
+                        parts.headers.extend(helper.headers().await?);
+                    }
                     let response = client
                         .request(parts.method, parts.uri.to_string())
                         .version(parts.version)
@@ -108,8 +116,8 @@ impl opentelemetry_http::HttpClient for RuntimeHttpClient {
                         .body(body)
                         .timeout(timeout)
                         .send()
-                        .await?
-                        .error_for_status()?;
+                        .await;
+                    let response = response?.error_for_status()?;
                     let mut builder = http::Response::builder().status(response.status());
                     if let Some(headers) = builder.headers_mut() {
                         *headers = response.headers().clone();

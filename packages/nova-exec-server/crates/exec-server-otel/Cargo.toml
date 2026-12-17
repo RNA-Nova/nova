@@ -14,6 +14,8 @@ chrono = { workspace = true }
 bytes = { workspace = true }
 nova-exec-server-utils-absolute-path = { path = "../exec-server-utils-absolute-path" }
 nova-exec-server-http-client = { workspace = true }
+nova-exec-server-http-headers-helper = { workspace = true }
+nova-exec-server-utils-process = { workspace = true }
 nova-exec-server-utils-string = { path = "../exec-server-utils-string" }
 nova-exec-server-protocol-core = { path = "../exec-server-protocol-core" }
 eventsource-stream = { workspace = true }
@@ -63,6 +65,7 @@ opentelemetry_sdk = { workspace = true, features = [
     "testing",
 ] }
 pretty_assertions = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]

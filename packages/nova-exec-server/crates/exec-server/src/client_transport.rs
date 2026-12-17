@@ -7,19 +7,36 @@ use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
+use tokio::time::sleep;
 use tokio::time::timeout;
+use tokio::time::timeout_at;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use tracing::warn;
 
+use crate::registry_auth::AuthError;
+use crate::registry_auth::AuthProvider;
+use http::HeaderMap;
 use nova_exec_server_http_client::HttpClientFactory;
+use nova_exec_server_http_client::Request;
+use nova_exec_server_http_client::RequestCompression;
 use nova_exec_server_protocol_core::shell_environment::scrub_non_inheritable_env_vars;
 use nova_exec_server_utils_rustls_provider::ensure_rustls_crypto_provider;
+use nova_exec_server_websocket_client::WebSocketConnection;
 use nova_exec_server_websocket_client::WebSocketConnector;
 use nova_exec_server_websocket_client::WebSocketTlsMode;
 
 use crate::ExecServerClient;
 use crate::ExecServerError;
+use crate::client::NoiseInitializeContext;
+use crate::client::accepted::AcceptedConnectionSource;
+use crate::client::is_environment_offline_error;
+use crate::client::is_retryable_registry_error;
+use crate::client::registry_recovery_retry_delay;
+use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
+use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT;
 use crate::client_api::ExecServerClientConnectOptions;
 use crate::client_api::ExecServerTransportParams;
 use crate::client_api::NoiseRendezvousConnectArgs;
@@ -29,19 +46,40 @@ use crate::client_api::RemoteExecServerConnectArgs;
 use crate::client_api::StdioExecServerCommand;
 use crate::client_api::StdioExecServerConnectArgs;
 use crate::connection::JsonRpcConnection;
+use crate::connection::JsonRpcConnectionEvent;
 use crate::noise_channel::NoiseChannelIdentity;
 use crate::noise_relay::NoiseHarnessConnectionArgs;
 use crate::noise_relay::noise_harness_connection_from_websocket_with_readiness;
 use crate::noise_relay::noise_relay_websocket_config;
-use crate::registry_auth::AuthError;
-use crate::registry_auth::AuthProvider;
+use crate::relay::HARNESS_KEY_VALIDATION_TIMEOUT;
+use crate::relay::harness_connection_from_websocket;
 use crate::trace_context::current_rendezvous_headers;
-use nova_exec_server_http_client::Request;
-use nova_exec_server_http_client::RequestCompression;
-use nova_exec_server_websocket_client::WebSocketConnection;
 
 const MAX_STDIO_STDERR_LOG_LINE_LEN: u64 = 8 * 1024;
-const ENVIRONMENT_CLIENT_NAME: &str = "nova-exec-server";
+const ENVIRONMENT_CLIENT_NAME: &str = "nova-environment"; // 品牌映射（上游 codex-environment）
+const INITIAL_REGISTRY_MAX_RETRIES: u32 = 4;
+const REGISTRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+const INITIAL_REGISTRY_OPERATION_TIMEOUT: Duration = Duration::from_secs(14);
+const PROVISIONED_ENVIRONMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+// Leave time after executor validation for relay transit and RPC initialize.
+const NOISE_RECOVERY_INITIALIZE_TIMEOUT: Duration =
+    HARNESS_KEY_VALIDATION_TIMEOUT.saturating_add(Duration::from_secs(10));
+
+async fn connect_noise_bundle(
+    provider: &dyn NoiseRendezvousConnectProvider,
+    identity: &NoiseChannelIdentity,
+) -> Result<NoiseRendezvousConnectBundle, ExecServerError> {
+    timeout(
+        REGISTRY_REQUEST_TIMEOUT,
+        provider.connect_bundle(identity.public_key()),
+    )
+    .await
+    .map_err(|_| {
+        ExecServerError::EnvironmentRegistryRequest(
+            nova_exec_server_http_client::RouteAwareRequestError::Timeout,
+        )
+    })?
+}
 
 pub(crate) async fn connect_websocket_request(
     request: http::Request<()>,
@@ -150,14 +188,32 @@ fn is_websocket_handshake_header(name: &http::header::HeaderName) -> bool {
         || name.as_str().starts_with("sec-websocket-")
 }
 
-/// 一次物理重连及其初始化参数。
+/// Everything the recovery loop needs for one connection attempt.
 ///
-/// `attempt_permit` 必须持有到 initialize 完成，避免宿主在替换连接尚未
-/// 接管会话时并发提交下一次替换。
+/// An attempt may also carry a permit whose lifetime must extend until the
+/// attempt finishes.
 pub(crate) struct ReconnectAttempt {
-    pub(crate) connection: JsonRpcConnection,
-    pub(crate) options: ExecServerClientConnectOptions,
+    connection: JsonRpcConnection,
+    options: ExecServerClientConnectOptions,
     attempt_permit: Option<OwnedSemaphorePermit>,
+    noise_context: Option<NoiseInitializeContext>,
+}
+
+struct OpenNoiseRendezvousConnection {
+    environment_id: String,
+    executor_registration_id: String,
+    stream_id: String,
+    handshake_started: Instant,
+    connection: JsonRpcConnection,
+    pending_tasks: Vec<AbortOnDropHandle<()>>,
+    options: ExecServerClientConnectOptions,
+    handshake_ready: tokio::sync::oneshot::Receiver<Result<(), ExecServerError>>,
+}
+
+struct ReadyNoiseRendezvousConnection {
+    connection: JsonRpcConnection,
+    options: ExecServerClientConnectOptions,
+    noise_context: NoiseInitializeContext,
 }
 
 impl ReconnectAttempt {
@@ -169,18 +225,33 @@ impl ReconnectAttempt {
             connection,
             options,
             attempt_permit: None,
+            noise_context: None,
+        }
+    }
+
+    fn with_noise_context(
+        connection: JsonRpcConnection,
+        options: ExecServerClientConnectOptions,
+        noise_context: NoiseInitializeContext,
+    ) -> Self {
+        Self {
+            connection,
+            options,
+            attempt_permit: None,
+            noise_context: Some(noise_context),
         }
     }
 
     pub(crate) fn with_attempt_permit(
         connection: JsonRpcConnection,
         options: ExecServerClientConnectOptions,
-        permit: OwnedSemaphorePermit,
+        attempt_permit: OwnedSemaphorePermit,
     ) -> Self {
         Self {
             connection,
             options,
-            attempt_permit: Some(permit),
+            attempt_permit: Some(attempt_permit),
+            noise_context: None,
         }
     }
 
@@ -190,95 +261,176 @@ impl ReconnectAttempt {
         JsonRpcConnection,
         ExecServerClientConnectOptions,
         Option<OwnedSemaphorePermit>,
+        Option<NoiseInitializeContext>,
     ) {
-        (self.connection, self.options, self.attempt_permit)
+        (
+            self.connection,
+            self.options,
+            self.attempt_permit,
+            self.noise_context,
+        )
     }
 }
 
 /// Reopens the transport for one logical exec-server client session.
 ///
-/// URL connections reuse their configured endpoint.
-#[derive(Clone)]
-pub(crate) struct NoiseReconnectStrategy {
-    provider: Arc<dyn NoiseRendezvousConnectProvider>,
-    identity: NoiseChannelIdentity,
-    http_client_factory: HttpClientFactory,
-}
-
-impl NoiseReconnectStrategy {
-    async fn connect_args(
-        &self,
-        resume_session_id: Option<String>,
-    ) -> Result<NoiseRendezvousConnectArgs, ExecServerError> {
-        let bundle = self
-            .provider
-            .connect_bundle(self.identity.public_key())
-            .await?;
-        Ok(NoiseRendezvousConnectArgs {
-            bundle,
-            harness_identity: self.identity.clone(),
-            client_name: ENVIRONMENT_CLIENT_NAME.to_string(),
-            connect_timeout: crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
-            initialize_timeout: crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT,
-            resume_session_id,
-            http_client_factory: self.http_client_factory.clone(),
-        })
-    }
-}
-
+/// URL connections reuse their configured endpoint. Noise connections retain
+/// the harness identity but fetch a fresh single-use authorization bundle for
+/// every physical connection attempt.
 #[derive(Clone)]
 pub(crate) enum ExecServerReconnectStrategy {
-    WebSocket(RemoteExecServerConnectArgs),
-    Noise(NoiseReconnectStrategy),
-    Accepted(crate::client::accepted::AcceptedConnectionSource),
+    Accepted(AcceptedConnectionSource),
+    WebSocket {
+        args: RemoteExecServerConnectArgs,
+        http_headers: HeaderMap,
+    },
+    NoiseRendezvous {
+        // Registration can renew; recovery still pins the executor's Noise identity.
+        executor_public_key: crate::NoiseChannelPublicKey,
+        provider: Arc<dyn NoiseRendezvousConnectProvider>,
+        identity: NoiseChannelIdentity,
+        client_name: String,
+        connect_timeout: Duration,
+        http_client_factory: HttpClientFactory,
+    },
 }
 
 impl ExecServerReconnectStrategy {
     pub(crate) async fn resume(
         &self,
         session_id: &str,
+        stage: &mut &'static str,
     ) -> Result<ReconnectAttempt, ExecServerError> {
         match self {
-            Self::WebSocket(args) => {
+            Self::Accepted(source) => source.next_connection(session_id).await,
+            Self::WebSocket { args, http_headers } => {
+                *stage = "websocket_upgrade";
                 let mut args = args.clone();
                 args.resume_session_id = Some(session_id.to_string());
-                let connection = ExecServerClient::open_websocket_connection(&args).await?;
+                let connection =
+                    ExecServerClient::open_websocket_connection(&args, http_headers).await?;
                 Ok(ReconnectAttempt::new(connection, args.into()))
             }
-            Self::Noise(strategy) => {
-                let args = strategy.connect_args(Some(session_id.to_string())).await?;
-                let (connection, options) = ExecServerClient::open_noise_connection(args).await?;
-                Ok(ReconnectAttempt::new(connection, options))
+            Self::NoiseRendezvous {
+                executor_public_key,
+                provider,
+                identity,
+                client_name,
+                connect_timeout,
+                http_client_factory,
+            } => {
+                *stage = "registry_connect";
+                let bundle = connect_noise_bundle(provider.as_ref(), identity).await?;
+                if &bundle.executor_public_key != executor_public_key {
+                    return Err(ExecServerError::Protocol(
+                        "executor key changed during session recovery".to_string(),
+                    ));
+                }
+                // An expired rendezvous URL can make the same executor register again.
+                // Initialization must still resume the original session on that executor.
+                *stage = "websocket_upgrade";
+                let opened = ExecServerClient::open_noise_rendezvous_connection(
+                    NoiseRendezvousConnectArgs {
+                        bundle,
+                        harness_identity: identity.clone(),
+                        client_name: client_name.clone(),
+                        connect_timeout: *connect_timeout,
+                        initialize_timeout: NOISE_RECOVERY_INITIALIZE_TIMEOUT,
+                        resume_session_id: Some(session_id.to_string()),
+                        http_client_factory: http_client_factory.clone(),
+                    },
+                )
+                .await?;
+                *stage = "noise_handshake";
+                let ready = ExecServerClient::finish_noise_rendezvous_connection(opened).await?;
+                Ok(ReconnectAttempt::with_noise_context(
+                    ready.connection,
+                    ready.options,
+                    ready.noise_context,
+                ))
             }
-            Self::Accepted(source) => source.next_connection(session_id).await,
         }
     }
 }
 
 impl ExecServerClient {
     /// Open the selected transport and run the common JSON-RPC initialization.
+    /// Noise connection details are fetched here so reconnects get a fresh URL
+    /// and authorization without replacing the harness identity.
     pub(crate) async fn connect_for_transport(
         transport_params: ExecServerTransportParams,
         http_client_factory: HttpClientFactory,
+        started: &mut Option<Instant>,
     ) -> Result<Self, ExecServerError> {
-        let (websocket_url, connect_timeout, initialize_timeout) = match transport_params {
+        let (transport_params, deferred_readiness) = match transport_params {
+            ExecServerTransportParams::Deferred(deferred) => {
+                (deferred.transport, Some(deferred.readiness))
+            }
+            transport_params => (transport_params, None),
+        };
+
+        let provisioning_deadline = if let Some(mut readiness) = deferred_readiness {
+            let provisioning_result = readiness
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| {
+                    ExecServerError::Disconnected(
+                        "environment unavailable: environment provisioning ended before completion"
+                            .to_string(),
+                    )
+                })?
+                .clone()
+                .ok_or_else(|| {
+                    ExecServerError::Disconnected(
+                        "environment unavailable: provisioning remained pending after completion"
+                            .to_string(),
+                    )
+                })?;
+            provisioning_result.map_err(ExecServerError::ProvisioningFailed)?;
+            Some(Instant::now() + PROVISIONED_ENVIRONMENT_CONNECT_TIMEOUT)
+        } else {
+            None
+        };
+
+        *started = Some(Instant::now());
+        let websocket = match transport_params {
+            ExecServerTransportParams::Deferred(_) => {
+                return Err(ExecServerError::Protocol(
+                    "nested deferred exec-server transports are unsupported".to_string(),
+                ));
+            }
             ExecServerTransportParams::WebSocketUrl {
                 websocket_url,
                 connect_timeout,
                 initialize_timeout,
-            } => (websocket_url, connect_timeout, initialize_timeout),
+                http_headers,
+            } => (
+                websocket_url,
+                connect_timeout,
+                initialize_timeout,
+                http_headers,
+            ),
             ExecServerTransportParams::NoiseRendezvous { provider, identity } => {
-                let strategy = NoiseReconnectStrategy {
+                let (ready, executor_public_key) = Self::open_initial_noise_rendezvous_connection(
+                    &provider,
+                    &identity,
+                    http_client_factory.clone(),
+                    provisioning_deadline,
+                )
+                .await?;
+                let reconnect_strategy = ExecServerReconnectStrategy::NoiseRendezvous {
+                    executor_public_key,
                     provider,
                     identity,
+                    client_name: ENVIRONMENT_CLIENT_NAME.to_string(),
+                    connect_timeout: DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
                     http_client_factory,
                 };
-                let args = strategy.connect_args(None).await?;
-                let (connection, options) = Self::open_noise_connection(args).await?;
-                return Self::connect_with_recovery(
-                    connection,
-                    options,
-                    Some(ExecServerReconnectStrategy::Noise(strategy)),
+                return Self::connect_with_recovery_and_noise_context(
+                    ready.connection,
+                    ready.options,
+                    Some(reconnect_strategy),
+                    ready.noise_context,
                 )
                 .await;
             }
@@ -295,49 +447,233 @@ impl ExecServerClient {
                 .await;
             }
         };
-        Self::connect_websocket(RemoteExecServerConnectArgs {
-            websocket_url,
-            client_name: ENVIRONMENT_CLIENT_NAME.to_string(),
-            connect_timeout,
-            initialize_timeout,
-            resume_session_id: None,
-            http_client_factory,
-        })
+        let (websocket_url, connect_timeout, initialize_timeout, http_headers) = websocket;
+        Self::connect_websocket_with_headers(
+            RemoteExecServerConnectArgs {
+                websocket_url,
+                client_name: ENVIRONMENT_CLIENT_NAME.to_string(),
+                connect_timeout,
+                initialize_timeout,
+                resume_session_id: None,
+                http_client_factory,
+            },
+            http_headers,
+        )
         .await
     }
 
+    #[tracing::instrument(name = "nova.exec_server.remote.noise.connect", skip_all)]
+    async fn open_initial_noise_rendezvous_connection(
+        provider: &Arc<dyn NoiseRendezvousConnectProvider>,
+        identity: &NoiseChannelIdentity,
+        http_client_factory: HttpClientFactory,
+        provisioning_deadline: Option<Instant>,
+    ) -> Result<(ReadyNoiseRendezvousConnection, crate::NoiseChannelPublicKey), ExecServerError>
+    {
+        let open_connection = |bundle: NoiseRendezvousConnectBundle| {
+            Self::open_noise_rendezvous_connection(NoiseRendezvousConnectArgs {
+                bundle,
+                harness_identity: identity.clone(),
+                client_name: ENVIRONMENT_CLIENT_NAME.to_string(),
+                connect_timeout: DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
+                initialize_timeout: DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT,
+                resume_session_id: None,
+                http_client_factory: http_client_factory.clone(),
+            })
+        };
+        let mut deadline = Instant::now() + INITIAL_REGISTRY_OPERATION_TIMEOUT;
+        let retry_key = uuid::Uuid::new_v4().to_string();
+        let mut retries = 0;
+        let mut refreshed_unauthorized_bundle = false;
+        let connect_bundle = || connect_noise_bundle(provider.as_ref(), identity);
+        let mut result = connect_bundle().await;
+        loop {
+            let bundle = match result {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    // A provisioned executor may be resuming after an earlier ready
+                    // report. Only offline responses get the longer, fixed deadline.
+                    let retry_deadline = match provisioning_deadline {
+                        Some(deadline) if is_environment_offline_error(&error) => deadline,
+                        _ if is_retryable_registry_error(&error)
+                            && retries < INITIAL_REGISTRY_MAX_RETRIES =>
+                        {
+                            deadline
+                        }
+                        _ => return Err(error),
+                    };
+                    // Session resumption owns its separate recovery deadline.
+                    let delay = registry_recovery_retry_delay(&retry_key, retries);
+                    retries += 1;
+                    result = match timeout_at(retry_deadline, async {
+                        sleep(delay).await;
+                        connect_bundle().await
+                    })
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => return Err(error),
+                    };
+                    continue;
+                }
+            };
+            let executor_public_key = bundle.executor_public_key.clone();
+            match open_connection(bundle).await {
+                Err(error)
+                    if !refreshed_unauthorized_bundle
+                        && matches!(
+                            &error,
+                            ExecServerError::WebSocketConnect { source, .. }
+                                if matches!(
+                                    source,
+                                    tokio_tungstenite::tungstenite::Error::Http(response)
+                                        if response.status().as_u16() == 401
+                                )
+                        ) =>
+                {
+                    refreshed_unauthorized_bundle = true;
+                    deadline = Instant::now() + INITIAL_REGISTRY_OPERATION_TIMEOUT;
+                    retries = 0;
+                    result = connect_bundle().await;
+                }
+                result => {
+                    let opened = result?;
+                    let ready = Self::finish_noise_rendezvous_connection(opened).await?;
+                    return Ok((ready, executor_public_key));
+                }
+            }
+        }
+    }
+
+    pub async fn connect_websocket(
+        args: RemoteExecServerConnectArgs,
+    ) -> Result<Self, ExecServerError> {
+        Self::connect_websocket_with_headers(args, HeaderMap::new()).await
+    }
+
+    async fn connect_websocket_with_headers(
+        args: RemoteExecServerConnectArgs,
+        http_headers: HeaderMap,
+    ) -> Result<Self, ExecServerError> {
+        let connection = Self::open_websocket_connection(&args, &http_headers).await?;
+        let options = args.clone().into();
+        Self::connect_with_recovery(
+            connection,
+            options,
+            Some(ExecServerReconnectStrategy::WebSocket { args, http_headers }),
+        )
+        .await
+    }
+
+    pub(crate) async fn open_websocket_connection(
+        args: &RemoteExecServerConnectArgs,
+        http_headers: &HeaderMap,
+    ) -> Result<JsonRpcConnection, ExecServerError> {
+        ensure_rustls_crypto_provider();
+        let websocket_url = args.websocket_url.clone();
+        let connect_timeout = args.connect_timeout;
+        let mut request = websocket_url
+            .as_str()
+            .into_client_request()
+            .map_err(|source| ExecServerError::WebSocketConnect {
+                url: websocket_url.clone(),
+                source,
+            })?;
+        request.headers_mut().extend(http_headers.clone());
+        let connector = WebSocketConnector::new_with_tls_mode(
+            &args.http_client_factory,
+            WebSocketTlsMode::TungsteniteDefault,
+        )
+        .map_err(|error| ExecServerError::WebSocketConfiguration(error.to_string()))?;
+        let stream = connect_websocket_request(
+            request,
+            websocket_url.clone(),
+            connector,
+            connect_timeout,
+            !http_headers.is_empty() && websocket_url.starts_with("ws://"),
+        )
+        .await?;
+
+        let connection_label = format!("exec-server websocket {websocket_url}");
+        let connection = if is_rendezvous_harness_url(&websocket_url) {
+            harness_connection_from_websocket(stream, connection_label)
+        } else {
+            JsonRpcConnection::from_websocket(stream, connection_label)
+        };
+        Ok(connection)
+    }
+
+    /// Opens a raw rendezvous transport for the stdio relay bridge without starting JSON-RPC.
     pub async fn connect_noise_rendezvous_transport(
         args: NoiseRendezvousConnectArgs,
     ) -> Result<JsonRpcConnection, ExecServerError> {
-        Self::open_noise_connection(args)
-            .await
-            .map(|(connection, _)| connection)
+        let opened = Self::open_noise_rendezvous_connection(args).await?;
+        let ready = Self::finish_noise_rendezvous_connection(opened).await?;
+        Ok(ready.connection)
     }
 
-    /// 使用 Registry 签发的一次性材料建立 Noise Relay；公开单次连接不隐式重放授权。
+    /// Connect to one exec-server through an authenticated rendezvous stream
+    /// using a caller-supplied single-use authorization bundle.
+    ///
+    /// The executor key is pinned before JSON-RPC starts; the websocket carries
+    /// only ciphertext after that. Environment-managed connections use a
+    /// retained [`NoiseRendezvousConnectProvider`] so recovery can fetch a fresh
+    /// bundle for each reconnect.
+    #[tracing::instrument(
+        name = "nova.exec_server.remote.harness.connect",
+        skip_all,
+        fields(
+            otel.kind = "client",
+            otel.name = "nova.exec_server.remote.harness.connect",
+        )
+    )]
     pub async fn connect_noise_rendezvous(
         args: NoiseRendezvousConnectArgs,
     ) -> Result<Self, ExecServerError> {
-        let (connection, options) = Self::open_noise_connection(args).await?;
-        Self::connect_with_recovery(connection, options, None).await
+        let opened = Self::open_noise_rendezvous_connection(args).await?;
+        let ready = Self::finish_noise_rendezvous_connection(opened).await?;
+        Self::connect_with_recovery_and_noise_context(
+            ready.connection,
+            ready.options,
+            /*reconnect_strategy*/ None,
+            ready.noise_context,
+        )
+        .await
     }
 
-    async fn open_noise_connection(
+    #[tracing::instrument(
+        name = "nova.exec_server.remote.noise.websocket_connect",
+        skip_all,
+        fields(
+            otel.kind = "client",
+            otel.name = "nova.exec_server.remote.noise.websocket_connect",
+            environment_id = %args.bundle.environment_id,
+            executor_registration_id = %args.bundle.executor_registration_id,
+        )
+    )]
+    async fn open_noise_rendezvous_connection(
         args: NoiseRendezvousConnectArgs,
-    ) -> Result<(JsonRpcConnection, ExecServerClientConnectOptions), ExecServerError> {
+    ) -> Result<OpenNoiseRendezvousConnection, ExecServerError> {
         ensure_rustls_crypto_provider();
-        let options = ExecServerClientConnectOptions {
-            client_name: args.client_name.clone(),
-            initialize_timeout: args.initialize_timeout,
-            resume_session_id: args.resume_session_id.clone(),
-        };
+        // Keep the registry-issued URL, key, and authorization together for this
+        // connection attempt.
+        let NoiseRendezvousConnectArgs {
+            bundle,
+            harness_identity,
+            client_name,
+            connect_timeout,
+            initialize_timeout,
+            resume_session_id,
+            http_client_factory,
+        } = args;
         let NoiseRendezvousConnectBundle {
+            http_headers,
             websocket_url,
             environment_id,
             executor_registration_id,
             executor_public_key,
             harness_key_authorization,
-        } = args.bundle;
+        } = bundle;
         let diagnostic_url = websocket_url
             .split(['?', '#'])
             .next()
@@ -350,97 +686,172 @@ impl ExecServerClient {
                 url: diagnostic_url.clone(),
                 source,
             })?;
+        if !http_headers.is_empty() && request.uri().scheme_str() != Some("wss") {
+            return Err(ExecServerError::Protocol(
+                "Noise WebSocket admission headers require wss://".to_string(),
+            ));
+        }
+        for (name, value) in &http_headers {
+            if is_websocket_handshake_header(name) {
+                return Err(ExecServerError::Protocol(
+                    "invalid Noise WebSocket admission header".to_string(),
+                ));
+            }
+            let mut value = value.clone();
+            value.set_sensitive(true);
+            request.headers_mut().insert(name, value);
+        }
         request.headers_mut().extend(current_rendezvous_headers());
-        let connector = WebSocketConnector::new_with_tls_mode(
-            &args.http_client_factory,
-            WebSocketTlsMode::TungsteniteDefault,
-        )
-        .map_err(|error| ExecServerError::WebSocketConfiguration(error.to_string()))?
-        .with_tcp_nodelay();
-        let stream = timeout(
-            args.connect_timeout,
-            connector.connect(request, noise_relay_websocket_config()),
+        let (stream, _) = timeout(
+            connect_timeout,
+            WebSocketConnector::new_with_tls_mode(
+                &http_client_factory,
+                WebSocketTlsMode::TungsteniteDefault,
+            )
+            .map_err(|error| ExecServerError::WebSocketConfiguration(error.to_string()))?
+            .with_tcp_nodelay()
+            .connect(request, noise_relay_websocket_config()),
         )
         .await
         .map_err(|_| ExecServerError::WebSocketConnectTimeout {
             url: diagnostic_url.clone(),
-            timeout: args.connect_timeout,
+            timeout: connect_timeout,
         })?
         .map_err(|source| ExecServerError::WebSocketConnect {
             url: diagnostic_url.clone(),
             source,
-        })?
-        .0;
-        let connection = noise_harness_connection_from_websocket_with_readiness(
+        })?;
+
+        let connection_label = format!("Noise exec-server rendezvous websocket {diagnostic_url}");
+        let mut connection = noise_harness_connection_from_websocket_with_readiness(
             stream,
             NoiseHarnessConnectionArgs {
-                connection_label: format!("Nova exec-server Noise rendezvous {diagnostic_url}"),
-                environment_id,
-                executor_registration_id,
-                identity: args.harness_identity,
+                connection_label,
+                environment_id: environment_id.clone(),
+                executor_registration_id: executor_registration_id.clone(),
+                identity: harness_identity,
                 responder_public_key: executor_public_key,
                 harness_key_authorization,
             },
         );
-        timeout(args.initialize_timeout, connection.handshake_ready)
-            .await
-            .map_err(|_| ExecServerError::InitializeTimedOut {
-                timeout: args.initialize_timeout,
-            })?
-            .map_err(|_| ExecServerError::Closed)?;
-        Ok((connection.connection, options))
+        // Until RpcClient can take ownership, close the socket if the handshake
+        // fails or an enclosing deadline cancels the attempt.
+        let pending_tasks = connection
+            .connection
+            .task_handles
+            .drain(..)
+            .map(AbortOnDropHandle::new)
+            .collect();
+        Ok(OpenNoiseRendezvousConnection {
+            environment_id,
+            executor_registration_id,
+            stream_id: connection.stream_id,
+            handshake_started: connection.handshake_started,
+            connection: connection.connection,
+            pending_tasks,
+            options: ExecServerClientConnectOptions {
+                client_name,
+                initialize_timeout,
+                resume_session_id,
+            },
+            handshake_ready: connection.handshake_ready,
+        })
     }
 
-    pub async fn connect_websocket(
-        args: RemoteExecServerConnectArgs,
-    ) -> Result<Self, ExecServerError> {
-        let connection = Self::open_websocket_connection(&args).await?;
-        let options = args.clone().into();
-        Self::connect_with_recovery(
-            connection,
-            options,
-            Some(ExecServerReconnectStrategy::WebSocket(args)),
+    #[tracing::instrument(
+        name = "nova.exec_server.remote.noise.handshake",
+        skip_all,
+        parent = initialize_span,
+        fields(
+            otel.kind = "client",
+            otel.name = "nova.exec_server.remote.noise.handshake",
         )
-        .await
+    )]
+    async fn wait_for_noise_handshake(
+        connection: &mut OpenNoiseRendezvousConnection,
+        deadline: Instant,
+        initialize_timeout: Duration,
+        initialize_span: &tracing::Span,
+    ) -> Result<(), ExecServerError> {
+        match timeout_at(deadline, &mut connection.handshake_ready).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(ExecServerError::Disconnected(
+                "Noise harness handshake failed before connection became ready".to_string(),
+            )),
+            Err(_) => {
+                tracing::event!(
+                    name: "nova.exec_server.noise_handshake_failed",
+                    target: "nova_exec_server_otel.trace_safe",
+                    tracing::Level::WARN,
+                    event.name = "nova.exec_server.noise_handshake_failed",
+                    noise_event = "handshake",
+                    noise_outcome = "failed",
+                    noise_side = "harness",
+                    noise_reason = "timeout",
+                    timeout_ms = initialize_timeout.as_millis() as u64,
+                    elapsed_ms = connection.handshake_started.elapsed().as_millis() as u64,
+                    environment_id = %connection.environment_id,
+                    executor_registration_id = %connection.executor_registration_id,
+                    stream_id = %connection.stream_id,
+                );
+                Err(ExecServerError::InitializeTimedOut {
+                    timeout: initialize_timeout,
+                })
+            }
+        }
     }
 
-    pub(crate) async fn open_websocket_connection(
-        args: &RemoteExecServerConnectArgs,
-    ) -> Result<JsonRpcConnection, ExecServerError> {
-        ensure_rustls_crypto_provider();
-        let websocket_url = args.websocket_url.clone();
-        let connect_timeout = args.connect_timeout;
-        let request = websocket_url
-            .as_str()
-            .into_client_request()
-            .map_err(|source| ExecServerError::WebSocketConnect {
-                url: websocket_url.clone(),
-                source,
-            })?;
-        let connector = WebSocketConnector::new_with_tls_mode(
-            &args.http_client_factory,
-            WebSocketTlsMode::TungsteniteDefault,
-        )
-        .map_err(|error| ExecServerError::WebSocketConfiguration(error.to_string()))?;
-        let (stream, _) = timeout(
-            connect_timeout,
-            connector.connect(
-                request,
-                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default(),
+    async fn finish_noise_rendezvous_connection(
+        mut connection: OpenNoiseRendezvousConnection,
+    ) -> Result<ReadyNoiseRendezvousConnection, ExecServerError> {
+        // Preserve the legacy initialize request span as the post-WebSocket
+        // startup parent while making its two child operations visible.
+        let initialize_timeout = connection.options.initialize_timeout;
+        let noise_context = NoiseInitializeContext {
+            executor_registration_id: connection.executor_registration_id.clone(),
+            span: tracing::info_span!(
+                "nova.exec_server.request",
+                otel.kind = "client",
+                otel.name = "initialize",
+                method = "initialize",
             ),
+            timeout_for_error: initialize_timeout,
+        };
+        let deadline = Instant::now() + initialize_timeout;
+        let readiness = Self::wait_for_noise_handshake(
+            &mut connection,
+            deadline,
+            initialize_timeout,
+            &noise_context.span,
         )
-        .await
-        .map_err(|_| ExecServerError::WebSocketConnectTimeout {
-            url: websocket_url.clone(),
-            timeout: connect_timeout,
-        })?
-        .map_err(|source| ExecServerError::WebSocketConnect {
-            url: websocket_url.clone(),
-            source,
-        })?;
-
-        let connection_label = format!("exec-server websocket {websocket_url}");
-        Ok(JsonRpcConnection::from_websocket(stream, connection_label))
+        .await;
+        if let Err(mut error) = readiness {
+            // Before readiness, the transport reports the reason through the
+            // connection event channel, but no RpcClient is reading it yet.
+            if matches!(error, ExecServerError::Disconnected(_))
+                && let Ok(JsonRpcConnectionEvent::Disconnected {
+                    reason: Some(reason),
+                }) = connection.connection.incoming_rx.try_recv()
+            {
+                error = ExecServerError::Disconnected(format!(
+                    "Noise harness handshake failed before connection became ready: {reason}"
+                ));
+            }
+            return Err(error);
+        }
+        connection.connection.task_handles.extend(
+            connection
+                .pending_tasks
+                .into_iter()
+                .map(AbortOnDropHandle::detach),
+        );
+        let mut options = connection.options;
+        options.initialize_timeout = deadline.saturating_duration_since(Instant::now());
+        Ok(ReadyNoiseRendezvousConnection {
+            connection: connection.connection,
+            options,
+            noise_context,
+        })
     }
 
     pub(crate) async fn connect_stdio_command(
@@ -499,19 +910,20 @@ impl ExecServerClient {
     }
 }
 
+fn is_rendezvous_harness_url(websocket_url: &str) -> bool {
+    let Some((_path, query)) = websocket_url.split_once('?') else {
+        return false;
+    };
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(key, value)| key == "role" && value == "harness")
+}
+
 fn stdio_command_process(stdio_command: &StdioExecServerCommand) -> Command {
-    // 对位 codex 39f4277087 client_transport.rs：经 background_command 构造（Windows 下
-    // CREATE_NO_WINDOW 抑制控制台分配）。偏差说明：nova 的对位物内联在
-    // exec-server-windows-sandbox crate，exec-server 仅在 Windows 目标依赖该 crate；
-    // 非 Windows 平台 background_command 语义本就等同 Command::new，故直接构造。
-    #[cfg(windows)]
-    let mut command = Command::from(
-        nova_exec_server_windows_sandbox::background_command::background_command(
-            &stdio_command.program,
-        ),
-    );
-    #[cfg(not(windows))]
-    let mut command = Command::new(&stdio_command.program);
+    let mut command = Command::from(nova_exec_server_utils_process::background_command(
+        &stdio_command.program,
+    ));
     command.args(&stdio_command.args);
     command.envs(&stdio_command.env);
     scrub_non_inheritable_env_vars(command.as_std_mut());
@@ -522,3 +934,7 @@ fn stdio_command_process(stdio_command: &StdioExecServerCommand) -> Command {
     command.process_group(0);
     command
 }
+
+#[cfg(test)]
+#[path = "client_transport_tests.rs"]
+mod tests;

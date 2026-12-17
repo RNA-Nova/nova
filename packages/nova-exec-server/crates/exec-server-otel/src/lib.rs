@@ -4,10 +4,12 @@ pub(crate) mod network_policy;
 pub(crate) mod provider;
 pub(crate) mod trace_context;
 
+mod headers_helper;
 mod otlp;
 mod targets;
 
 pub use crate::config::OtelExporter;
+pub use crate::config::OtelHeadersHelper;
 pub use crate::config::OtelHttpProtocol;
 pub use crate::config::OtelSettings;
 pub use crate::config::OtelTlsConfig;
@@ -23,6 +25,7 @@ pub use crate::trace_context::inject_span_w3c_trace_headers;
 pub use crate::trace_context::set_parent_from_context;
 pub use crate::trace_context::set_parent_from_w3c_trace_context;
 pub use crate::trace_context::span_w3c_trace_context;
+pub use crate::trace_context::w3c_trace_context_from_context;
 // 对位 codex fa1242c83b：TRACEPARENT 环境继承入口（消费者在 app-server/exec 非镜像面，词汇照收）。
 pub use crate::trace_context::traceparent_context_from_env;
 pub use crate::trace_context::validate_tracestate_entries;

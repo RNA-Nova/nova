@@ -12,7 +12,7 @@ async fn enabled_request_logging_emits_transport_url_and_body() {
     let logs = capture_transport_logs(HttpClient::new(test_reqwest_client())).await;
 
     assert!(logs.contains("log capture sentinel"));
-    assert!(logs.contains("url-secret"));
+    assert!(logs.contains("url-secret"), "captured logs:\n{logs}");
     assert!(logs.contains("body-secret"));
 }
 
@@ -86,18 +86,12 @@ async fn capture_transport_logs(client: HttpClient) -> String {
             .with_writer(move || TestLogWriter(Arc::clone(&writer_buffer)))
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target(
-                        "nova_exec_server_http_client::transport",
-                        tracing::Level::TRACE,
-                    )
-                    .with_target(
-                        "nova_exec_server_http_client::client",
-                        tracing::Level::DEBUG,
-                    ),
+                    .with_target("nova_http_client::transport", tracing::Level::TRACE)
+                    .with_target("nova_http_client::client", tracing::Level::DEBUG),
             ),
     );
     let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::trace!(target: "nova_exec_server_http_client::transport", "log capture sentinel");
+    tracing::trace!(target: "nova_http_client::transport", "log capture sentinel");
     let mut request = Request::new(
         Method::POST,
         format!("http://{server_addr}/request?token=url-secret"),

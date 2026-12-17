@@ -21,6 +21,7 @@ nova-exec-server-network-proxy = { workspace = true }
 nova-exec-server-protocol-core = { workspace = true }
 nova-exec-server-shell-command = { workspace = true }
 nova-exec-server-utils-path-uri = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 
 # windowsMxc 能力位按 mxc-sandbox 可用性如实上报（对位 codex exec-server-protocol
 # 的 cfg(windows) 依赖；非 windows 端恒 false，不引入依赖）

@@ -1603,6 +1603,25 @@ async fn root_metadata_symlinks_cannot_reopen_approved_denials() {
     std::fs::write(private.join("reopened/secret"), "private").unwrap();
     std::fs::write(private.join("sibling"), "sibling").unwrap();
     std::fs::copy(nova_linux_sandbox_exe(), work.join("sandbox")).unwrap();
+    // Carry the bundled fallback into the isolated root. Cargo builds without
+    // an embedded digest can use the system binary when no bundle is available.
+    let sandbox_exe = nova_linux_sandbox_exe();
+    let fixture_bwrap = nova_exec_server_linux_sandbox::find_bundled_bwrap_for_exe(
+        &sandbox_exe,
+        &std::env::current_dir().expect("current directory"),
+        |key| std::env::var_os(key),
+    )
+    .map(AbsolutePathBuf::into_path_buf)
+    .or_else(|| {
+        option_env!("NOVA_EXEC_SERVER_BWRAP_SHA256")
+            .is_none_or(|digest| digest.chars().all(|character| character == '0'))
+            .then(|| bwrap.clone())
+    })
+    .expect("digest-verified builds require the matching bundled bubblewrap");
+    let resources = work.join("nova-resources");
+    std::fs::create_dir(&resources).unwrap();
+    nova_exec_server_utils_cargo_bin::copy_executable(&fixture_bwrap, &resources.join("bwrap"))
+        .unwrap();
 
     let path_entry = |path: &str, access| {
         FileSystemSandboxEntry::new(

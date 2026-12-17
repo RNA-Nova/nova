@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from enum import Enum
 from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -55,6 +56,9 @@ FS_CLOSE = "fs/close"
 FS_WRITE_FILE = "fs/writeFile"
 FS_CREATE_DIRECTORY = "fs/createDirectory"
 FS_GET_METADATA = "fs/getMetadata"
+FS_GET_METADATA_BATCH = "fs/getMetadataBatch"
+FS_WATCH_MISSING = "fs/watchMissing"
+FS_MISSING_CHANGED = "fs/missingChanged"
 FS_CANONICALIZE = "fs/canonicalize"
 FS_READ_DIRECTORY = "fs/readDirectory"
 FS_WALK = "fs/walk"
@@ -191,6 +195,14 @@ class EnvironmentCapabilities(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
     network_proxy_launch: bool = Field(default=False, alias="networkProxyLaunch")
+    network_proxy_review_domains: bool = Field(
+        default=False, alias="networkProxyReviewDomains"
+    )
+    network_proxy_transparent_tcp: bool = Field(
+        default=False, alias="networkProxyTransparentTcp"
+    )
+    fs_metadata_batch: bool = Field(default=False, alias="fsMetadataBatch")
+    fs_watch_missing: bool = Field(default=False, alias="fsWatchMissing")
     environment_config_read: bool = Field(default=False, alias="environmentConfigRead")
     sandboxed_file_streaming: bool = Field(
         default=False, alias="sandboxedFileStreaming"
@@ -282,8 +294,16 @@ class ExecMetadata(BaseModel):
     """可选工具归因（executor 遥测用，非授权依据——旧客户端省略、旧 executor 忽略）"""
 
     model_config = ConfigDict(populate_by_name=True)
+    #: 对位 codex ThreadId：仅接受 UUID，并以规范字符串上线
     thread_id: str | None = Field(default=None, alias="threadId")
     tool_call_id: str | None = Field(default=None, alias="toolCallId")
+
+    @field_validator("thread_id")
+    @classmethod
+    def validate_thread_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return str(UUID(value))
 
 
 class ProcessStartParams(BaseModel):
@@ -635,6 +655,45 @@ class FileMetadata(BaseModel):
     size: int
     created_at_ms: int = Field(..., alias="createdAtMs")
     modified_at_ms: int = Field(..., alias="modifiedAtMs")
+
+
+class FsGetMetadataBatchParams(BaseModel):
+    """fs/getMetadataBatch 请求：保序返回每个路径的独立结果。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+    paths: list[str]
+    follow_symlinks: bool | None = Field(default=None, alias="followSymlinks")
+    sandbox: FileSystemSandboxContext | None = None
+
+
+class FsGetMetadataBatchResponse(BaseModel):
+    """每项形如 {"Ok": FileMetadata} 或 {"Err": JsonRpcError}。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+    results: list[dict[str, FileMetadata | JsonRpcError]]
+
+
+class FsWatchMissingParams(BaseModel):
+    """fs/watchMissing 请求：观察一组缺失路径及一个可选现存路径。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+    watch_id: int = Field(..., alias="watchId")
+    missing: list[str]
+    present: str | None = None
+
+
+class FsWatchMissingResponse(BaseModel):
+    """观察是否已在当前物理连接上建立。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+    watching: bool
+
+
+class FsMissingChangedNotification(BaseModel):
+    """观察失效通知：路径变化、连接丢失或被更新的观察替代。"""
+
+    model_config = ConfigDict(populate_by_name=True)
+    watch_id: int = Field(..., alias="watchId")
 
 
 class FsCanonicalizeParams(BaseModel):
@@ -1182,9 +1241,10 @@ class ShellSnapshotRequest(BaseModel):
 
 
 class ManagedNetworkSandboxContext(BaseModel):
-    """托管网络上下文（loopback 代理端口 + 本地绑定许可 + Unix socket 许可）。"""
+    """托管网络上下文（透明 TCP、loopback 代理端口、本地绑定与 Unix socket 许可）。"""
 
     model_config = ConfigDict(populate_by_name=True)
+    transparent_tcp: bool = Field(default=False, alias="transparentTcp")
     loopback_ports: list[int] = Field(default_factory=list, alias="loopbackPorts")
     allow_local_binding: bool = Field(default=False, alias="allowLocalBinding")
     #: 有效托管网络策略放行的 Unix socket 路径
@@ -1331,8 +1391,9 @@ class NetworkMode(str, Enum):
 
 
 class NetworkDomainPermission(str, Enum):
-    """网络目标的允许或拒绝决策。"""
+    """网络目标的空、允许或拒绝决策。"""
 
+    NONE = "none"
     ALLOW = "allow"
     DENY = "deny"
 
@@ -1381,6 +1442,7 @@ class RemoteNetworkProxyConfig(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
     enabled: bool = False
     enable_socks5: bool = Field(default=False, alias="enableSocks5")
+    transparent_tcp: bool = Field(default=False, alias="transparentTcp")
     enable_socks5_udp: bool = Field(default=False, alias="enableSocks5Udp")
     allow_upstream_proxy: bool = Field(default=False, alias="allowUpstreamProxy")
     dangerously_allow_all_unix_sockets: bool = Field(
@@ -1389,6 +1451,7 @@ class RemoteNetworkProxyConfig(BaseModel):
     mode: NetworkMode = NetworkMode.NONE
     #: None = 未配置域名名单，不主动放行任何域名。
     domains: NetworkDomainPermissions | None = None
+    review_domains: list[str] = Field(default_factory=list, alias="reviewDomains")
     #: None = 未配置 Unix socket 名单，不主动放行任何 socket。
     unix_sockets: NetworkUnixSocketPermissions | None = Field(
         default=None, alias="unixSockets"

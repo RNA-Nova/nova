@@ -64,8 +64,6 @@ fn spawn_http_listener(
                     Err(error) => panic!("HTTP listener should accept: {error}"),
                 }
             };
-            // macOS 的 accept 会继承 listener 的 O_NONBLOCK（Linux 不继承）：
-            // 显式回到阻塞模式，否则请求字节未到时 read 立即 EAGAIN
             stream
                 .set_nonblocking(false)
                 .expect("HTTP stream should become blocking");
@@ -168,7 +166,6 @@ fn reqwest_default_route_preserves_transport_proxy_behavior() {
     assert_eq!(route, OutboundProxyRoute::TransportDefault);
 }
 
-// 对位 codex 3bb0a530d1 随迁：无效目的地必须落到 Unavailable，不执行 PAC。
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_proxy_configuration_rejects_invalid_destination() {
@@ -324,7 +321,6 @@ async fn async_resolution_uses_cached_route_before_global_permit() {
     assert_eq!(route, OutboundProxyRoute::Direct);
 }
 
-// 对位 codex 421082e79d（#47852）随迁：缓存被持锁时解析必须让出而非阻塞 worker。
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[tokio::test(flavor = "current_thread")]
 async fn async_resolution_yields_while_cache_is_locked() {
@@ -485,11 +481,11 @@ async fn route_aware_pool_logs_only_the_final_redirect_outcome() {
             })
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target("nova_exec_server_http_client", tracing::Level::TRACE),
+                    .with_target("nova_http_client", tracing::Level::TRACE),
             ),
     );
     let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::debug!(target: "nova_exec_server_http_client", "log capture sentinel");
+    tracing::debug!(target: "nova_http_client", "log capture sentinel");
 
     let response = tokio::time::timeout(Duration::from_secs(2), pool.get(&initial_url).send())
         .await

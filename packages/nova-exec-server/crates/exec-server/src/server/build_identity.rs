@@ -20,7 +20,7 @@ use nova_exec_server_utils_path_uri::PathUri;
 
 /// 对位锚点 `BuildInfo` 的盖戳来源：构建环境供给 STABLE_GIT_COMMIT；未盖戳
 /// （含 cargo 开发构建）为 "dev"——非 40 位十六进制，build_id 因此返回 None。
-const BUILD_COMMIT: &str = match option_env!("STABLE_GIT_COMMIT") {
+pub const BUILD_COMMIT: &str = match option_env!("STABLE_GIT_COMMIT") {
     Some(commit) => commit,
     None => "dev",
 };
@@ -28,7 +28,7 @@ const BUILD_COMMIT: &str = match option_env!("STABLE_GIT_COMMIT") {
 pub(super) static PROVIDER_ID: LazyLock<Option<String>> =
     LazyLock::new(|| build_id(BUILD_COMMIT, env!("NOVA_EXEC_SERVER_BUILD_TARGET")));
 
-static INSTALL_CONTEXT: LazyLock<io::Result<InstallContext>> =
+pub(super) static INSTALL_CONTEXT: LazyLock<io::Result<InstallContext>> =
     LazyLock::new(InstallContext::current);
 
 pub(super) fn validate_install_context() -> io::Result<()> {
@@ -58,7 +58,7 @@ fn prepend_path_dirs() -> io::Result<Vec<PathUri>> {
 /// 方必须用运行中可执行文件的盖戳与 target。稳定编码为
 /// `git:<full lowercase commit>:<target>` 的 SHA-256，不含版本。它标识一种标准
 /// 构建配置，不是精确的可执行字节。
-fn build_id(build_commit: &str, target: &str) -> Option<String> {
+pub fn build_id(build_commit: &str, target: &str) -> Option<String> {
     if build_commit.len() != 40
         || !build_commit.bytes().all(|byte| byte.is_ascii_hexdigit())
         || target.is_empty()

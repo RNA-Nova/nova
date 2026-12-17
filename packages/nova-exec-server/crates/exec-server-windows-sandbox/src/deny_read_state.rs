@@ -4,14 +4,12 @@ use crate::deny_read_acl::lexical_path_key;
 use crate::setup::sandbox_dir;
 use anyhow::Context;
 use anyhow::Result;
-// 对位 codex de3721a7be
 use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
-// 对位 codex de3721a7be：状态文件改走句柄级打开/校验/原地写
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -40,7 +38,6 @@ struct PersistentDenyReadAclState {
 /// each SID, apply the new desired set first, and only then revoke stale paths
 /// from the same SID so profile changes do not leave old deny-read ACEs behind.
 ///
-// 对位 codex de3721a7be：文档同步——损坏簿记在应用当前 deny 后重建，未知历史限制保留
 /// Malformed bookkeeping is rebuilt after applying current denies. Unknown
 /// historical restrictions cannot safely be revoked and remain in place.
 ///
@@ -84,8 +81,6 @@ pub unsafe fn sync_persistent_deny_read_acls(
     Ok(applied_paths)
 }
 
-// 对位 codex de3721a7be：损坏读取在 2 秒期限内重试（稳定期改用排除活跃写者的
-// share mode），到期仍未恢复则按空簿记重建；I/O 错误照常传播
 fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -129,8 +124,6 @@ fn load_state(path: &Path) -> Result<PersistentDenyReadAclState> {
     }
 }
 
-// 对位 codex de3721a7be：原地写——校验前不 truncate，保持文件身份与权限；
-// 共享冲突在 2 秒期限内重试；拒绝 delete 访问持有者造成的替换
 fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state).context("serialize deny-read ACL state")?;
     (|| -> Result<()> {
@@ -165,7 +158,6 @@ fn store_state(path: &Path, state: &PersistentDenyReadAclState) -> Result<()> {
     .with_context(|| format!("write deny-read ACL state {}", path.display()))
 }
 
-// 对位 codex de3721a7be：新增状态文件校验——拒 reparse point、拒多硬链接
 fn validate_state_file(file: &File) -> Result<()> {
     let mut info = unsafe { std::mem::zeroed::<winfs::BY_HANDLE_FILE_INFORMATION>() };
     if unsafe { winfs::GetFileInformationByHandle(file.as_raw_handle() as win::HANDLE, &mut info) }
@@ -181,7 +173,6 @@ fn validate_state_file(file: &File) -> Result<()> {
     Ok(())
 }
 
-// 对位 codex de3721a7be：新增 Windows 端测试模块
 #[cfg(test)]
 #[path = "deny_read_state_tests.rs"]
 mod tests;

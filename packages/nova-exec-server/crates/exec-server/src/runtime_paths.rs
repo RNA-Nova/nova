@@ -15,6 +15,10 @@ pub struct ExecServerRuntimePaths {
     /// Trusted startup policy; requests and repository config cannot change PID isolation.
     /// （对位 codex 39f4277087 `ExecServerRuntimeOptions::linux_sandbox_pid_namespace`）
     pub linux_sandbox_pid_namespace: LinuxSandboxPidNamespace,
+    /// Enable transparent TCP for managed Linux command launches.
+    pub linux_sandbox_transparent_tcp: bool,
+    /// Mandatory next hop for opaque SOCKS TCP when set by provisioning.
+    pub tcp_upstream_proxy: Option<nova_exec_server_network_proxy::TcpUpstreamProxy>,
     /// Trusted startup routing; request policy still controls destination access.
     /// （对位 codex 39f4277087 `ExecServerRuntimeOptions::proxy_private_ips_via_upstream`）
     pub proxy_private_ips_via_upstream: bool,
@@ -44,6 +48,8 @@ impl ExecServerRuntimePaths {
     ) -> std::io::Result<Self> {
         Ok(Self {
             linux_sandbox_pid_namespace: LinuxSandboxPidNamespace::default(),
+            linux_sandbox_transparent_tcp: false,
+            tcp_upstream_proxy: None,
             proxy_private_ips_via_upstream: false,
             executor_self_exe: absolute_path(executor_self_exe)?,
             executor_linux_sandbox_exe: executor_linux_sandbox_exe
@@ -58,6 +64,11 @@ impl ExecServerRuntimePaths {
     /// （对位 codex 39f4277087）
     pub fn with_linux_sandbox_pid_namespace(mut self, mode: LinuxSandboxPidNamespace) -> Self {
         self.linux_sandbox_pid_namespace = mode;
+        self
+    }
+
+    pub fn with_linux_sandbox_transparent_tcp(mut self, enabled: bool) -> Self {
+        self.linux_sandbox_transparent_tcp = enabled;
         self
     }
 

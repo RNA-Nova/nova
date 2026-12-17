@@ -1,0 +1,235 @@
+name: Exec signed packages
+
+# 手动生成三平台正式签名制品。缺少组织证书或公证凭据时作业必须失败，
+# 不回退自签、不上传未签名包。制品经 Actions artifacts 输出，发布前再由维护者审阅。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exec 节点版本（写入 nova-package.json）
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  signed-package:
+    name: signed package / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: packages/nova-exec-server
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: 安装 Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - name: 准备 Linux musl 构建目标
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: 安装 cosign
+        if: runner.os == 'Linux'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Azure Trusted Signing 登录
+        if: runner.os == 'Windows'
+        uses: Azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: 准备 Azure Trusted Signing 客户端
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NOVA_WINDOWS_TS_ENDPOINT: ${{ vars.NOVA_WINDOWS_TS_ENDPOINT }}
+          NOVA_WINDOWS_TS_ACCOUNT: ${{ vars.NOVA_WINDOWS_TS_ACCOUNT }}
+          NOVA_WINDOWS_TS_PROFILE: ${{ vars.NOVA_WINDOWS_TS_PROFILE }}
+          NOVA_MSIX_PUBLISHER: ${{ vars.NOVA_MSIX_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('NOVA_WINDOWS_TS_ENDPOINT', 'NOVA_WINDOWS_TS_ACCOUNT', 'NOVA_WINDOWS_TS_PROFILE', 'NOVA_MSIX_PUBLISHER')) {
+              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+                  throw "缺少发布配置 $name"
+              }
+          }
+          $version = '1.0.95'
+          $expected = '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f'
+          $root = 'target/packages'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $nupkg = Join-Path $root "microsoft.trusted.signing.client.$version.nupkg"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/$version/microsoft.trusted.signing.client.$version.nupkg" -OutFile $nupkg
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $nupkg).Hash.ToLowerInvariant() -ne $expected) {
+              throw 'Trusted Signing 客户端摘要 mismatch'
+          }
+          Expand-Archive -LiteralPath $nupkg -DestinationPath "$root/trusted-signing-client" -Force
+          $dlib = (Resolve-Path "$root/trusted-signing-client/bin/x64/Azure.CodeSigning.Dlib.dll").Path
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw '未找到 Windows SDK signtool.exe' }
+          $makeappx = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter makeappx.exe -Recurse |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) { throw '未找到 Windows SDK makeappx.exe' }
+          "NOVA_WINDOWS_DLIB=$dlib" >> $env:GITHUB_ENV
+          "NOVA_SIGNTOOL=$($signtool.FullName)" >> $env:GITHUB_ENV
+          "NOVA_MAKEAPPX=$($makeappx.FullName)" >> $env:GITHUB_ENV
+          @{
+              Endpoint = $env:NOVA_WINDOWS_TS_ENDPOINT
+              CodeSigningAccountName = $env:NOVA_WINDOWS_TS_ACCOUNT
+              CertificateProfileName = $env:NOVA_WINDOWS_TS_PROFILE
+          } | ConvertTo-Json | Set-Content -LiteralPath "$root/trusted-signing.json" -Encoding utf8
+
+      - name: 准备 macOS Developer ID 与公证凭据
+        if: runner.os == 'macOS'
+        env:
+          NOVA_MACOS_CERTIFICATE: ${{ secrets.NOVA_MACOS_CERTIFICATE }}
+          NOVA_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.NOVA_MACOS_CERTIFICATE_PASSWORD }}
+          NOVA_MACOS_NOTARY_KEY: ${{ secrets.NOVA_MACOS_NOTARY_KEY }}
+          NOVA_MACOS_NOTARY_KEY_ID: ${{ secrets.NOVA_MACOS_NOTARY_KEY_ID }}
+          NOVA_MACOS_NOTARY_ISSUER: ${{ secrets.NOVA_MACOS_NOTARY_ISSUER }}
+          NOVA_MACOS_IDENTITY: ${{ vars.NOVA_MACOS_IDENTITY }}
+        run: |
+          set -euo pipefail
+          for name in NOVA_MACOS_CERTIFICATE NOVA_MACOS_CERTIFICATE_PASSWORD \
+            NOVA_MACOS_NOTARY_KEY NOVA_MACOS_NOTARY_KEY_ID \
+            NOVA_MACOS_NOTARY_ISSUER NOVA_MACOS_IDENTITY; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::缺少发布配置 $name" >&2
+              exit 1
+            fi
+          done
+          certificate="$RUNNER_TEMP/nova-developer-id.p12"
+          notary_key="$RUNNER_TEMP/nova-app-store-connect.p8"
+          keychain="$RUNNER_TEMP/nova-release.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          printf '%s' "$NOVA_MACOS_CERTIFICATE" | base64 -D > "$certificate"
+          printf '%s' "$NOVA_MACOS_NOTARY_KEY" | base64 -D > "$notary_key"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" \
+            -P "$NOVA_MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          security default-keychain -d user -s "$keychain"
+          xcrun notarytool store-credentials nova-release \
+            --key "$notary_key" --key-id "$NOVA_MACOS_NOTARY_KEY_ID" \
+            --issuer "$NOVA_MACOS_NOTARY_ISSUER"
+          echo "NOVA_MACOS_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "NOVA_MACOS_IDENTITY=$NOVA_MACOS_IDENTITY" >> "$GITHUB_ENV"
+
+      - name: 构建未签名 staging 包
+        run: >-
+          python -m scripts.build_package
+          --version "${{ inputs.version }}"
+          --package-dir target/packages/release
+          --no-archive
+
+      - name: 签名 Linux 归档（Sigstore OIDC）
+        if: runner.os == 'Linux'
+        run: >-
+          python -m scripts.sign_package
+          --package-dir target/packages/release
+          --archive target/packages/release.tar.gz
+
+      - name: 签名并公证 macOS 归档
+        if: runner.os == 'macOS'
+        run: >-
+          python -m scripts.sign_package
+          --package-dir target/packages/release
+          --archive target/packages/release.zip
+          --macos-identity "$NOVA_MACOS_IDENTITY"
+          --macos-notary-profile nova-release
+
+      - name: 签名 Windows 可执行文件并归档
+        if: runner.os == 'Windows'
+        run: >-
+          python -m scripts.sign_package
+          --package-dir target/packages/release
+          --archive target/packages/release.zip
+          --signtool "$NOVA_SIGNTOOL"
+          --windows-dlib "$NOVA_WINDOWS_DLIB"
+          --windows-metadata target/packages/trusted-signing.json
+
+      - name: 构建 MSIX staging 包
+        if: runner.os == 'Windows'
+        run: >-
+          python -m scripts.build_msix_package
+          --version "${{ inputs.version }}"
+          --publisher "$NOVA_MSIX_PUBLISHER"
+          --package-dir target/packages/msix-staging
+          --output target/packages/release.msix
+          --entrypoint-bin target/x86_64-pc-windows-msvc/release/nova-exec-server.exe
+          --sandbox-service-bin target/x86_64-pc-windows-msvc/release/nova-windows-sandbox-service.exe
+          --command-runner-bin target/x86_64-pc-windows-msvc/release/nova-command-runner.exe
+          --windows-sandbox-setup-bin target/x86_64-pc-windows-msvc/release/nova-windows-sandbox-setup.exe
+          --rg-bin target/dotslash-cache/x86_64-pc-windows-msvc-rg/rg.exe
+          --fd-bin target/dotslash-cache/x86_64-pc-windows-msvc-fd/fd.exe
+          --makeappx "$NOVA_MAKEAPPX"
+
+      - name: 签名 MSIX 包
+        if: runner.os == 'Windows'
+        run: >-
+          python -m scripts.sign_msix_package
+          --package-dir target/packages/msix-staging
+          --archive target/packages/release.msix
+          --makeappx "$NOVA_MAKEAPPX"
+          --signtool "$NOVA_SIGNTOOL"
+          --windows-dlib "$NOVA_WINDOWS_DLIB"
+          --windows-metadata target/packages/trusted-signing.json
+
+      - name: 清理 macOS 临时钥匙串
+        if: ${{ always() && runner.os == 'macOS' }}
+        run: |
+          if [[ -n "${NOVA_MACOS_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$NOVA_MACOS_KEYCHAIN" || true
+          fi
+
+      - name: 上传 Linux 签名制品
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nova-exec-node-${{ inputs.version }}-${{ runner.os }}
+          path: packages/nova-exec-server/target/packages/release.tar.gz*
+          if-no-files-found: error
+
+      - name: 上传 macOS 签名制品
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nova-exec-node-${{ inputs.version }}-${{ runner.os }}
+          path: packages/nova-exec-server/target/packages/release.zip
+          if-no-files-found: error
+
+      - name: 上传 Windows 签名制品
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: nova-exec-node-${{ inputs.version }}-${{ runner.os }}
+          path: |
+            packages/nova-exec-server/target/packages/release.zip
+            packages/nova-exec-server/target/packages/release.msix
+          if-no-files-found: error

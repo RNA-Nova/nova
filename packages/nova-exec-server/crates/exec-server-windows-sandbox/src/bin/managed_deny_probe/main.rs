@@ -1,4 +1,4 @@
-// Keep the ACL probe independent of test-harness startup, which writes NOVA_HOME.
+// Keep the ACL probe independent of test-harness startup, which writes NOVA_EXEC_SERVER_HOME.
 #[cfg(target_os = "windows")]
 mod win;
 

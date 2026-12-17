@@ -30,7 +30,8 @@ impl ExecServerClient {
         mut params: HttpRequestParams,
     ) -> Result<HttpRequestResponse, ExecServerError> {
         params.stream_response = false;
-        self.call(HTTP_REQUEST_METHOD, &params).await
+        let rpc_client = self.rpc_client().await?;
+        self.call_http_request(&rpc_client, &params).await
     }
 
     /// Performs an HTTP request and returns a body stream.
@@ -52,10 +53,7 @@ impl ExecServerClient {
             .await?;
         let mut registration =
             HttpBodyStreamRegistration::new(Arc::clone(&self.inner), request_id.clone());
-        let response = match self
-            .call_rpc(&rpc_client, HTTP_REQUEST_METHOD, &params)
-            .await
-        {
+        let response = match self.call_http_request(&rpc_client, &params).await {
             Ok(response) => response,
             Err(error) => {
                 self.inner.remove_http_body_stream(&request_id).await;
@@ -69,6 +67,42 @@ impl ExecServerClient {
             HttpResponseBodyStream::remote(Arc::clone(&self.inner), request_id, rx),
         ))
     }
+
+    // 对位 codex 0.172 call_http_request：HTTP 头里的字面量
+    // traceparent/tracestate 作为 W3C trace fallback（仅当本进程无活跃 span
+    // 时生效，见 RpcClient::call_with_trace_fallback）。
+    async fn call_http_request(
+        &self,
+        rpc_client: &Arc<crate::rpc::RpcClient>,
+        params: &HttpRequestParams,
+    ) -> Result<HttpRequestResponse, ExecServerError> {
+        let trace = trace_from_http_headers(&params.headers);
+        self.map_rpc_call_result(
+            rpc_client
+                .call_with_trace_fallback(HTTP_REQUEST_METHOD, params, trace)
+                .await,
+        )
+    }
+}
+
+// 对位 codex 0.172 trace_from_http_headers：只接受直接给值的头
+// （value_env_var 点名的头不算——避免把环境变量代发值误当调用方 trace），
+// 且经 OTel context 往返校验后才采用。
+fn trace_from_http_headers(
+    headers: &[crate::protocol::HttpHeader],
+) -> Option<nova_exec_server_protocol_core::protocol::W3cTraceContext> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name) && header.value_env_var.is_none())
+            .map(|header| header.value.clone())
+    };
+    let trace = nova_exec_server_protocol_core::protocol::W3cTraceContext {
+        traceparent: Some(header("traceparent")?),
+        tracestate: header("tracestate"),
+    };
+    nova_exec_server_otel::context_from_w3c_trace_context(&trace)
+        .and_then(|context| nova_exec_server_otel::w3c_trace_context_from_context(&context))
 }
 
 impl HttpClient for ExecServerClient {

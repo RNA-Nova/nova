@@ -1,4 +1,3 @@
-//! （对位 codex 39f4277087 `linux-sandbox/src/daemon_mounts.rs` 全文）
 //! Find host mount aliases that need the privileged socket directory mask.
 //! Mount roots describe filesystem identity; canonical paths alone miss bind mounts.
 //! Btrfs subvolume device numbers can differ from the containing mount's device.

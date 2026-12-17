@@ -7,8 +7,8 @@
 //! 适配点（codex → nova 线上形状）：
 //! - `proxy_url` / `socks_url`：codex 为带默认值的 `String`，nova 为 `Option<String>`；
 //!   解析时缺省回落到 `127.0.0.1:3128` / `127.0.0.1:8081`。
-//! - 域名条目字段名 `domain`（codex 为 `pattern`）；权限枚举无 `None` 变体，
-//!   冲突去重时 `Allow < Deny`（deny 胜出）。
+//! - 域名条目字段名 `domain`（codex 为 `pattern`）；冲突去重时
+//!   `None < Allow < Deny`（deny 胜出）。
 //! - `unix_sockets` 为 `Vec<{path, permission}>`（codex 为扁平 map）。
 //! - `mitm_hooks` 为 `Vec<String>`（codex 为结构化 hook 配置）；MITM 面第一期未移植。
 //! - 裁点：`credential_broker_openai_host` / `trusted_credential_broker_host`（凭证经纪）未移植。
@@ -81,8 +81,9 @@ impl NetworkDomainPermissions {
 
 const fn domain_permission_rank(permission: NetworkDomainPermission) -> u8 {
     match permission {
-        NetworkDomainPermission::Allow => 0,
-        NetworkDomainPermission::Deny => 1,
+        NetworkDomainPermission::None => 0,
+        NetworkDomainPermission::Allow => 1,
+        NetworkDomainPermission::Deny => 2,
     }
 }
 
@@ -145,6 +146,32 @@ impl NetworkProxyConfig {
 
     pub fn set_denied_domains(&mut self, denied_domains: Vec<String>) {
         self.set_domain_entries(denied_domains, NetworkDomainPermission::Deny);
+    }
+
+    /// 即使整批授权包含非法项，也仍应用其中合法的保存拒绝规则。
+    pub fn apply_saved_domain_rules(&mut self, allowed: Vec<String>, denied: &[String]) {
+        let valid_denials = crate::policy::compile_denylist(denied).is_ok();
+        if valid_denials && crate::policy::compile_allowlist(&allowed).is_ok() {
+            for host in allowed {
+                self.upsert_domain_permission(
+                    host,
+                    NetworkDomainPermission::Allow,
+                    crate::policy::normalize_host,
+                );
+            }
+        }
+        for host in denied {
+            if !valid_denials
+                && crate::policy::compile_denylist(std::slice::from_ref(host)).is_err()
+            {
+                continue;
+            }
+            self.upsert_domain_permission(
+                host.clone(),
+                NetworkDomainPermission::Deny,
+                str::to_ascii_lowercase,
+            );
+        }
     }
 
     pub fn upsert_domain_permission(
@@ -295,12 +322,6 @@ impl UnixStyleAbsolutePath {
     }
 }
 
-// 裁点（对位 codex 39f4277087 `socket_path.rs`）：锚点以 `executor_os: Platform`
-// 维度做不读本机的跨平台校验（Windows 语法的绝对路径在 macOS controller 上也可
-// 预验）。nova 不补该维度：executor_os 只在 executor 本地启动路径
-// （`from_remote_launch_config`）进入校验链，而 nova 的两个调用点都以本机语义
-// 校验（等价于锚点 `Platform::native()` 分支）；controller 侧跨平台预验面
-// （exec-server 调用点换签名）超出本 crate 边界，待 exec-server 批次评估。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValidatedUnixSocketPath {
     Native(AbsolutePathBuf),
@@ -332,16 +353,25 @@ impl ValidatedUnixSocketPath {
     }
 }
 
-pub(crate) fn validate_unix_socket_allowlist_paths(cfg: &NetworkProxyConfig) -> Result<()> {
+pub(crate) fn validate_unix_socket_allowlist_paths(
+    cfg: &NetworkProxyConfig,
+    executor_os: crate::Platform,
+) -> Result<()> {
     for (index, socket_path) in cfg.allow_unix_sockets().iter().enumerate() {
-        ValidatedUnixSocketPath::parse(socket_path)
-            .with_context(|| format!("invalid network.allow_unix_sockets[{index}]"))?;
+        anyhow::ensure!(
+            crate::socket_path::socket_path_is_absolute(executor_os, socket_path)
+                && !socket_path.contains('\0'),
+            "invalid network.allow_unix_sockets[{index}]: expected a NUL-free absolute path for {executor_os:?}, got {socket_path:?}"
+        );
     }
     Ok(())
 }
 
-pub fn resolve_runtime(cfg: &NetworkProxyConfig) -> Result<RuntimeConfig> {
-    validate_unix_socket_allowlist_paths(cfg)?;
+pub fn resolve_runtime(
+    cfg: &NetworkProxyConfig,
+    executor_os: crate::Platform,
+) -> Result<RuntimeConfig> {
+    validate_unix_socket_allowlist_paths(cfg, executor_os)?;
 
     let proxy_url = cfg.proxy_url.as_deref().unwrap_or(DEFAULT_PROXY_URL);
     let socks_url = cfg.socks_url.as_deref().unwrap_or(DEFAULT_SOCKS_URL);
@@ -359,7 +389,7 @@ pub fn resolve_runtime(cfg: &NetworkProxyConfig) -> Result<RuntimeConfig> {
 
 /// 返回已配置托管代理监听器使用的 loopback 端口（排序后）。
 pub fn managed_proxy_ports(cfg: &NetworkProxyConfig) -> Result<Vec<u16>> {
-    let runtime = resolve_runtime(cfg)?;
+    let runtime = resolve_runtime(cfg, crate::Platform::native())?;
     if runtime.http_addr.port() == 0 {
         bail!("network.proxy_url must use a fixed non-zero port for managed proxy provisioning");
     }
@@ -535,6 +565,7 @@ mod tests {
             NetworkProxyConfig {
                 enabled: false,
                 enable_socks5: false,
+                transparent_tcp: false,
                 enable_socks5_udp: false,
                 allow_upstream_proxy: false,
                 // 三态 Option（对位锚点 config.rs）：默认 None（省略），由 attachment
@@ -542,6 +573,7 @@ mod tests {
                 dangerously_allow_all_unix_sockets: None,
                 mode: NetworkMode::None,
                 domains: None,
+                review_domains: Vec::new(),
                 unix_sockets: None,
                 // 对位 codex 39f4277087：默认 None（省略），由 executor 的
                 // LocalBindingPolicy 归一；语义等价于旧的默认 false。
@@ -843,50 +875,79 @@ mod tests {
     }
 
     #[test]
-    fn resolve_runtime_rejects_relative_allow_unix_sockets_entries() {
-        let cfg = settings_with_unix_sockets(&["relative.sock"]);
-
-        let err = match resolve_runtime(&cfg) {
-            Ok(runtime) => panic!(
-                "relative allow_unix_sockets should fail, but resolve_runtime succeeded: {:?}",
-                runtime.http_addr
-            ),
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("network.allow_unix_sockets[0]"),
-            "error should point at the invalid allow_unix_sockets entry: {err:#}"
-        );
-    }
-
-    #[test]
-    fn resolve_runtime_rejects_nul_allow_unix_sockets_entries() {
-        // 对位锚点 config.rs `resolve_runtime_validates_allow_unix_sockets_for_executor_os`
-        // 的 NUL 用例：锚点带 executor_os 维度，nova 无该维度、校验即本机语义
-        // （等价于锚点矩阵的 Platform::native() 行），两个 NUL 用例一律必拒。
-        for path in ["/tmp/\0example.sock", "C:\\example\0.sock"] {
+    fn resolve_runtime_validates_allow_unix_sockets_for_executor_os() {
+        for (path, unix_absolute, windows_absolute) in [
+            ("relative.sock", false, false),
+            ("~/example.sock", false, false),
+            ("/tmp/example.sock", true, true),
+            (r"C:\example.sock", false, true),
+            ("C:/example.sock", false, true),
+            (r"\\server\share\example.sock", false, true),
+            (r"\\?\C:\example.sock", false, true),
+            (r"\\.\pipe\example", false, true),
+            (r"C:example.sock", false, false),
+            (r"\example.sock", false, false),
+            (r"\\server", false, false),
+            ("/tmp/\0example.sock", false, false),
+            ("C:\\example\0.sock", false, false),
+        ] {
             let cfg = settings_with_unix_sockets(&[path]);
-            assert!(
-                resolve_runtime(&cfg).is_err(),
-                "NUL-containing allow_unix_sockets entry must be rejected: {path:?}"
+            for (executor_os, accepted) in [
+                (crate::Platform::Linux, unix_absolute),
+                (crate::Platform::Macos, unix_absolute),
+                (crate::Platform::Windows, windows_absolute),
+                (crate::Platform::Unknown, unix_absolute || windows_absolute),
+            ] {
+                assert_eq!(
+                    resolve_runtime(&cfg, executor_os).is_ok(),
+                    accepted,
+                    "{executor_os:?}: {path:?}"
+                );
+            }
+            assert_eq!(
+                resolve_runtime(&cfg, crate::Platform::native()).is_ok(),
+                (Path::new(path).is_absolute() || path.starts_with('/')) && !path.contains('\0'),
+                "native parity: {path:?}"
             );
         }
     }
 
     #[test]
     fn resolve_runtime_accepts_unix_style_absolute_allow_unix_sockets_entries() {
-        let cfg = settings_with_unix_sockets(&["/private/tmp/example.sock"]);
+        let mut cfg = settings_with_unix_sockets(&[
+            "/private/tmp/example.sock",
+            "/tmp/../example.sock",
+            r"/tmp/name\part.sock",
+        ]);
+        for path in ["relative.sock", "~/example.sock", r"C:\example.sock", "\0"] {
+            cfg.unix_sockets
+                .as_mut()
+                .unwrap()
+                .entries
+                .push(NetworkUnixSocketPermissionEntry {
+                    path: path.to_string(),
+                    permission: NetworkUnixSocketPermission::Deny,
+                });
+        }
 
-        assert!(
-            resolve_runtime(&cfg).is_ok(),
-            "unix-style absolute allow_unix_sockets entry should be accepted"
-        );
+        for executor_os in [
+            crate::Platform::Linux,
+            crate::Platform::Macos,
+            crate::Platform::Windows,
+            crate::Platform::Unknown,
+        ] {
+            assert!(
+                resolve_runtime(&cfg, executor_os).is_ok(),
+                "unix-style absolute allow entries should be accepted; deny entries are not expanded"
+            );
+        }
     }
 
     #[test]
     fn resolve_runtime_uses_default_loopback_addrs_when_urls_unset() {
         // nova 适配：`proxy_url`/`socks_url` 为 None 时回落默认 loopback 端口。
-        let runtime = resolve_runtime(&NetworkProxyConfig::default()).unwrap();
+        let runtime =
+            resolve_runtime(&NetworkProxyConfig::default(), crate::Platform::native()).unwrap();
         assert_eq!(
             runtime.http_addr,
             "127.0.0.1:3128".parse::<SocketAddr>().unwrap()

@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fmt;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::time::Duration;
+
+const DEFAULT_HEADERS_HELPER_REFRESH_INTERVAL_MS: u64 = 29 * 60 * 1_000;
 
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
 pub(crate) fn resolve_exporter(exporter: &OtelExporter) -> OtelExporter {
@@ -21,6 +26,9 @@ pub fn validate_span_attributes(attributes: &BTreeMap<String, String>) -> std::i
 
 #[derive(Clone, Debug)]
 pub struct OtelSettings {
+    /// Optional credential helper shared by explicitly configured OTLP HTTP exporters.
+    pub headers_helper: Option<OtelHeadersHelper>,
+    pub executor_home: PathBuf,
     pub environment: String,
     pub service_name: String,
     pub service_version: String,
@@ -32,6 +40,30 @@ pub struct OtelSettings {
     pub tracestate: BTreeMap<String, BTreeMap<String, String>>,
     /// 共享 HTTP 路由与网络策略工厂（OTLP  exporters 与 exec 流量同栈）。
     pub http_client_factory: nova_exec_server_http_client::HttpClientFactory,
+}
+
+/// A shared command for explicit OTLP HTTP exporters; never used by built-in analytics.
+/// The command prints a JSON object of strings.
+/// Its headers override static headers. A failed run suspends exports until recovery.
+#[derive(Clone)]
+pub struct OtelHeadersHelper {
+    pub command: String,
+    /// A managed executable runs directly from its parent directory. User commands run from executor home.
+    pub managed: bool,
+    pub refresh_interval: Duration,
+    /// Signals whose exporter is authorized to receive this helper's headers.
+    pub apply_to_logs: bool,
+    pub apply_to_traces: bool,
+    pub apply_to_metrics: bool,
+}
+
+impl fmt::Debug for OtelHeadersHelper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtelHeadersHelper")
+            .field("command", &"[REDACTED]")
+            .field("refresh_interval", &self.refresh_interval)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -104,6 +136,9 @@ pub struct OtelFileConfig {
     pub exporter: OtelExporter,
     /// traces 出口（缺席 = 不安装 tracer provider）。
     pub trace_exporter: OtelExporter,
+    /// Optional local command that prints credentials for explicit OTLP HTTP exporters.
+    pub headers_helper: Option<String>,
+    pub headers_helper_refresh_interval_ms: Option<NonZeroU64>,
 }
 
 /// 从 executor 配置根装配遥测设置（对位 codex `build_provider` 的配置→装配形状）。
@@ -112,7 +147,24 @@ pub struct OtelFileConfig {
 /// - 配置根的其余段（sandbox/network/environments 词汇）不被本函数触碰。
 pub fn load_otel_settings(executor_home: &std::path::Path) -> std::io::Result<OtelSettings> {
     let config = read_otel_file_config(executor_home)?;
+    let headers_helper = config
+        .headers_helper
+        .as_ref()
+        .map(|command| OtelHeadersHelper {
+            command: command.clone(),
+            managed: false,
+            apply_to_logs: true,
+            apply_to_traces: true,
+            apply_to_metrics: true,
+            refresh_interval: Duration::from_millis(
+                config
+                    .headers_helper_refresh_interval_ms
+                    .map_or(DEFAULT_HEADERS_HELPER_REFRESH_INTERVAL_MS, NonZeroU64::get),
+            ),
+        });
     Ok(OtelSettings {
+        headers_helper,
+        executor_home: executor_home.to_path_buf(),
         environment: config
             .environment
             .and_then(|value| {
@@ -240,5 +292,28 @@ trace_exporter = { OtlpHttp = { endpoint = "http://127.0.0.1:4318/v1/traces", pr
             settings.trace_exporter,
             OtelExporter::OtlpHttp { .. }
         ));
+    }
+
+    #[test]
+    fn headers_helper_maps_to_settings_and_redacts_debug_output() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("config.toml"),
+            r#"
+[otel]
+headers_helper = "company-auth telemetry-headers"
+headers_helper_refresh_interval_ms = 1234
+"#,
+        )
+        .expect("write config");
+        let settings = load_otel_settings(temp.path()).expect("load settings");
+        let helper = settings.headers_helper.expect("headers helper");
+        assert_eq!(helper.command, "company-auth telemetry-headers");
+        assert_eq!(helper.refresh_interval, Duration::from_millis(1234));
+        assert!(!helper.managed);
+        assert!(helper.apply_to_logs && helper.apply_to_traces && helper.apply_to_metrics);
+        let debug = format!("{helper:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("company-auth"));
     }
 }

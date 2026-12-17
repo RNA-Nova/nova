@@ -19,46 +19,84 @@ const OTEL_SERVICE_NAME: &str = "nova-exec-server";
 #[derive(Debug, Parser)]
 #[command(name = "nova-exec-server")]
 #[command(about = "Nova remote executor service")]
+// 对位上游 standalone --version 契约（standalone_initializes_reports_version_and_runs_helpers）。
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<ExecServerSubcommand>,
 
     /// 将本执行端注册到 Nova Registry，而非只监听本地传输。
-    #[arg(long, value_name = "URL", requires = "environment_id")]
+    /// （对位 codex 0.172 exec_server_command.rs：remote 选项组全部
+    /// global = true，forward 子命令与顶层远程模式共享同一组字段。）
+    #[arg(long, value_name = "URL", requires = "environment_id", global = true)]
     remote: Option<String>,
 
     /// Registry 中预先 enrollment 的环境 ID。
-    #[arg(long, value_name = "ID", env = "NOVA_EXEC_SERVER_ENVIRONMENT_ID")]
+    /// （对位 codex 0.172：仅 long/value_name/global——上游无环境变量来源；
+    /// 此前的 NOVA_EXEC_SERVER_ENVIRONMENT_ID env 属自造扩展，会让环境值
+    /// 静默替代显式参数并满足 --remote 依赖，已按严格对位移除。）
+    #[arg(long, value_name = "ID", global = true)]
     environment_id: Option<String>,
 
+    /// 环境的人类可读名称（注册时上报 Registry）。
+    /// （对位 codex 0.172 exec_server_command.rs 同名 global 选项。）
+    #[arg(long = "name", value_name = "NAME", global = true)]
+    name: Option<String>,
+
     /// 远程注册后的承载协议：Noise Relay 或带鉴权的 Direct WebSocket。
-    #[arg(long, value_enum, default_value = "noise")]
+    #[arg(
+        long,
+        value_enum,
+        default_value = "noise",
+        requires = "remote",
+        requires_if("direct", "aws_sigv4"),
+        global = true
+    )]
     remote_transport: RemoteTransportArg,
 
     /// Nova Registry 的节点 token；也可用环境变量注入。
-    #[arg(long, env = "NOVA_EXEC_SERVER_REGISTRY_TOKEN", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "NOVA_EXEC_SERVER_REGISTRY_TOKEN",
+        hide_env_values = true,
+        requires = "remote",
+        global = true
+    )]
     registry_token: Option<String>,
 
     /// 从 enrollment JSON 读取 Nova Registry 的节点 token。
-    #[arg(long, value_name = "PATH", conflicts_with = "registry_token")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "registry_token",
+        requires = "remote",
+        global = true
+    )]
     registry_enrollment: Option<PathBuf>,
 
     /// 使用 AWS SigV4 签名 Direct 注册与 WebSocket 握手。
-    #[arg(long, requires = "remote")]
+    #[arg(long, requires = "remote", global = true)]
     aws_sigv4: bool,
-    #[arg(long, requires = "aws_sigv4")]
+    #[arg(long, requires = "aws_sigv4", global = true)]
     aws_profile: Option<String>,
-    #[arg(long, requires = "aws_sigv4")]
+    #[arg(long, requires = "aws_sigv4", global = true)]
     aws_region: Option<String>,
-    #[arg(long, default_value = "execute-api", requires = "aws_sigv4")]
+    #[arg(
+        long,
+        default_value = "execute-api",
+        requires = "aws_sigv4",
+        global = true
+    )]
     aws_service: String,
 
     /// Transport endpoint URL. Supported values: `ws://IP:PORT` (default), `stdio`/`stdio://`.
     /// （wss 不支持：服务端只做回环承载，TLS 归上层隧道/中继层。
     /// 默认值对位 codex 与 transport.rs 的 DEFAULT_LISTEN_URL——`:0` 临时端口，
-    /// 双实例不撞口，实际端口起服后打印在 stdout）
-    #[arg(long, value_name = "URL", default_value = nova_exec_server::DEFAULT_LISTEN_URL)]
-    listen: String,
+    /// 双实例不撞口，实际端口起服后打印在 stdout。
+    /// 对位 codex 0.172：Option 形态——缺省 None（由本地模式补默认值），
+    /// remote 模式下"显式给了 --listen"才触发传输/子命令组合校验。）
+    #[arg(long, value_name = "URL")]
+    listen: Option<String>,
 
     /// WebSocket 入站鉴权旗标组（对位 codex 39f4277087
     /// `exec_server_command.rs:78` 的 `#[command(flatten)] WebsocketAuthArgs`；
@@ -67,14 +105,8 @@ struct Cli {
     websocket_auth: WebsocketAuthArgs,
 
     /// Maximum number of requests to process concurrently on each connection.
-    /// 默认 1（Inline 串行，与 codex 对齐）：把跨请求竞态从结构上消灭——
-    /// 服务端共享状态不再被并发摸，无需维护"先查后做"审计纪律；
-    /// 长命令/流传输本就后台异步执行不受影响（实测薄 handler 下与并发无差）。
-    /// 显式调大仅用于"慢 handler + 并行调用"场景（如大 fs/readFile 整读时
-    /// 不堵整轮——实测该组合下并发快 150x）。
-    /// （对位 codex exec_server_command.rs：旗标名 `--concurrent-requests`，
     /// 直接以 RequestDispatchMode 的 FromStr 解析——0 经 NonZeroUsize 报错、
-    /// 超 Semaphore::MAX_PERMITS 钳到上限）。
+    /// 超 Semaphore::MAX_PERMITS 钳到上限。
     #[arg(
         long = "concurrent-requests",
         value_name = "COUNT",
@@ -94,39 +126,50 @@ struct Cli {
     /// other same-UID processes; enable only when provisioning a dedicated environment.
     /// （对位 codex 39f4277087 `exec_server_command.rs` 同名旗标；nova 本地监听与
     /// forward 子命令共用该启动策略）
-    #[arg(long, value_name = "MODE", default_value = "isolate")]
+    #[arg(long, value_name = "MODE", default_value = "isolate", global = true)]
     linux_sandbox_pid_namespace: nova_exec_server_sandboxing::LinuxSandboxPidNamespace,
+
+    /// Route managed Linux sandbox TCP through the SOCKS proxy.
+    #[arg(long, global = true)]
+    linux_sandbox_transparent_tcp: bool,
+
+    /// Require this HTTP CONNECT proxy for raw TCP from the managed SOCKS listener.
+    #[arg(long, value_name = "HOST:PORT", global = true)]
+    tcp_upstream_proxy: Option<nova_exec_server::TcpUpstreamProxy>,
 
     /// Allow permitted private IP destinations to use the configured upstream proxy.
     /// If no valid upstream proxy applies to the request protocol, connect directly.
     /// Loopback stays local. This flag does not require upstream routing.
     /// （对位 codex 39f4277087 `exec_server_command.rs` 同名旗标）
-    #[arg(long, env = "NOVA_EXEC_SERVER_PROXY_PRIVATE_IPS_VIA_UPSTREAM")]
+    #[arg(
+        long,
+        env = "NOVA_EXEC_SERVER_PROXY_PRIVATE_IPS_VIA_UPSTREAM",
+        global = true
+    )]
     proxy_private_ips_via_upstream: bool,
 
     /// 父死子随：WS 托管 spawn 场景下，父进程持有的 stdin 管道关闭即退出
     /// （对位 codex --exit-on-stdin-close / ParentLifetime::StdinPipe）。
     /// stdio 形态下 stdin 本就是传输线，EOF 自然结束服务，此旗标为 no-op。
-    #[arg(long, env = nova_exec_server::NOVA_EXEC_SERVER_EXIT_ON_STDIN_CLOSE_ENV_VAR)]
+    #[arg(
+        long,
+        env = nova_exec_server::NOVA_EXEC_SERVER_EXIT_ON_STDIN_CLOSE_ENV_VAR,
+        global = true
+    )]
     exit_on_stdin_close: bool,
 }
 
 #[derive(Clone, Debug, Subcommand)]
 enum ExecServerSubcommand {
     /// 将远程 Noise Relay 流转发到一个已运行的回环 exec-server。
-    Forward(ForwardArgs),
-}
-
-#[derive(Clone, Debug, clap::Args)]
-struct ForwardArgs {
-    #[arg(long, value_name = "WS_URL")]
-    connect: String,
-    #[arg(long, value_name = "URL")]
-    remote: String,
-    #[arg(long, value_name = "ID", env = "NOVA_EXEC_SERVER_ENVIRONMENT_ID")]
-    environment_id: String,
-    #[arg(long, env = "NOVA_EXEC_SERVER_REGISTRY_TOKEN", hide_env_values = true)]
-    registry_token: String,
+    /// （对位 codex 0.172：forward 与顶层 remote 选项共享——remote /
+    /// environment_id / registry_token 都是 global 参数，出现在 forward
+    /// 前后解析到同一组顶层字段；本子命令只承载 connect。）
+    Forward {
+        /// 目标 exec-server WebSocket URL。
+        #[arg(long, value_name = "WS_URL", requires = "remote")]
+        connect: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -136,6 +179,7 @@ enum RemoteTransportArg {
     Direct,
 }
 
+#[derive(Debug)]
 enum RemoteAuth {
     NovaToken(String),
     AwsSigV4 {
@@ -145,6 +189,7 @@ enum RemoteAuth {
     },
 }
 
+#[derive(Debug)]
 enum RunMode {
     Local,
     Remote {
@@ -153,7 +198,12 @@ enum RunMode {
         transport: RemoteTransportArg,
         auth: RemoteAuth,
     },
-    Forward(ForwardArgs),
+    Forward {
+        connect: String,
+        base_url: String,
+        environment_id: String,
+        auth: RemoteAuth,
+    },
 }
 
 /// 安装 stderr 日志 + otel 输出 layer（对位 codex exec_server_telemetry::init
@@ -312,34 +362,9 @@ fn assemble_otel_provider() -> Option<nova_exec_server_otel::OtelProvider> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn allowed_symlinked_nova_home_from_config()
--> Option<nova_exec_server_utils_absolute_path::AbsolutePathBuf> {
-    let home = nova_exec_server_utils_home_dir::find_nova_exec_server_home().ok()?;
-    let config_text = std::fs::read_to_string(home.join("config.toml")).ok()?;
-    if !allow_symlinked_nova_home_enabled(&config_text) {
-        return None;
-    }
-
-    // 保留 NOVA_EXEC_SERVER_HOME 配置的别名形式，但其规范化目标必须等于
-    // 实际 executor home（对位 codex allowed_symlinked_codex_home）。
-    let configured_alias = std::env::var_os("NOVA_EXEC_SERVER_HOME")
-        .filter(|path| !path.is_empty())
-        .and_then(|path| {
-            nova_exec_server_utils_absolute_path::AbsolutePathBuf::from_absolute_path(path).ok()
-        })
-        .filter(|path| path.canonicalize().ok().as_ref() == Some(&home));
-    Some(configured_alias.unwrap_or(home))
-}
-
-#[cfg(target_os = "macos")]
-fn allow_symlinked_nova_home_enabled(config_text: &str) -> bool {
-    config_text
-        .parse::<toml::Table>()
-        .ok()
-        .and_then(|config| config.get("allow_symlinked_nova_home")?.as_bool())
-        .unwrap_or(false)
-}
+// macOS 宽松项解析归 nova-exec-server-utils-home-dir 统一提供
+//（allowed_symlinked_nova_home_from_config），CLI 与集成测试夹具共用，
+// 不再保留本地副本。
 
 fn main() -> Result<()> {
     // 对位 codex arg0/src/lib.rs:61：启动早期注册/分派 spawn setup helper——
@@ -402,7 +427,7 @@ fn main() -> Result<()> {
         Some(arg)
             if arg
                 == std::ffi::OsStr::new(
-                    nova_exec_server_windows_sandbox::NOVA_EXEC_SERVER_WINDOWS_SANDBOX_ARG1,
+                    nova_exec_server_windows_sandbox::NOVA_WINDOWS_SANDBOX_ARG1,
                 ) =>
         {
             nova_exec_server_windows_sandbox::run_windows_sandbox_wrapper_main();
@@ -430,50 +455,100 @@ fn read_registry_enrollment(path: &std::path::Path) -> Result<String> {
     Ok(enrollment.node_token)
 }
 
+fn resolve_run_mode(cli: &Cli) -> Result<RunMode> {
+    // 对位 codex 0.172 validate_remote_transport 的手工冲突校验：global 参数
+    // 分置 forward 两侧时 Clap 只在各自侧检查，conflicts_with 无法跨侧生效，
+    // 必须在这里统一裁决鉴权源互斥，否则 enrollment 会静默压过 token。
+    if cli.registry_token.is_some() && cli.registry_enrollment.is_some() {
+        anyhow::bail!("--registry-token cannot be used with --registry-enrollment");
+    }
+    if cli.aws_sigv4 && (cli.registry_token.is_some() || cli.registry_enrollment.is_some()) {
+        anyhow::bail!("--aws-sigv4 cannot be used with --registry-token or --registry-enrollment");
+    }
+    let connect = match &cli.command {
+        Some(ExecServerSubcommand::Forward { connect }) => Some(connect.clone()),
+        None => None,
+    };
+    // 对位 codex 0.172 validate_remote_transport：Direct 传输不支持
+    // forward（Direct 只用于本机直连注册）。
+    if connect.is_some() && cli.remote_transport == RemoteTransportArg::Direct {
+        anyhow::bail!("direct exec-server transport does not support forwarding");
+    }
+    let Some(base_url) = cli.remote.clone() else {
+        return Ok(RunMode::Local);
+    };
+    // 对位上游 executor_credentials_require_https_or_loopback：生产 remote
+    // 模式的 Registry 凭据不走非回环明文 HTTP（token 会明文代发）。
+    nova_exec_server::require_registry_credentials_secure_transport(&base_url)?;
+    // 对位 codex 0.172 validate_remote_transport：remote 模式下显式 --listen
+    // 必须是 Noise 传输、无 forward 子命令、且 ws://IP:PORT 地址——
+    // Direct+--listen 或 forward+--listen 的组合没有合法语义。
+    if cli.remote.is_some() && cli.listen.is_some() {
+        let valid_remote_listen = cli.remote_transport == RemoteTransportArg::Noise
+            && connect.is_none()
+            && cli.listen.as_deref().is_some_and(|listen| {
+                listen
+                    .strip_prefix("ws://")
+                    .is_some_and(|addr| addr.parse::<std::net::SocketAddr>().is_ok())
+            });
+        anyhow::ensure!(
+            valid_remote_listen,
+            "remote --listen requires ws://IP:PORT, Noise transport, and no forward"
+        );
+    }
+    let environment_id = cli
+        .environment_id
+        .clone()
+        .context("--remote requires --environment-id")?;
+    let auth = if cli.aws_sigv4 {
+        // 对位 codex (Noise, aws_sigv4) 组合校验；反向组合
+        // (Direct, !aws_sigv4) 由 clap requires_if("direct", "aws_sigv4") 拦截。
+        if cli.remote_transport != RemoteTransportArg::Direct {
+            anyhow::bail!("--aws-sigv4 requires --remote-transport direct");
+        }
+        RemoteAuth::AwsSigV4 {
+            profile: cli.aws_profile.clone(),
+            region: cli.aws_region.clone(),
+            service: cli.aws_service.clone(),
+        }
+    } else {
+        let token = match cli.registry_enrollment.as_ref() {
+            Some(path) => read_registry_enrollment(path)?,
+            None => cli.registry_token.clone().context(
+                "--remote requires --registry-token, --registry-enrollment, or NOVA_EXEC_SERVER_REGISTRY_TOKEN",
+            )?,
+        };
+        RemoteAuth::NovaToken(token)
+    };
+    if let Some(connect) = connect {
+        return Ok(RunMode::Forward {
+            connect,
+            base_url,
+            environment_id,
+            auth,
+        });
+    }
+    Ok(RunMode::Remote {
+        base_url,
+        environment_id,
+        transport: cli.remote_transport,
+        auth,
+    })
+}
+
 #[tokio::main]
 async fn run_server() -> Result<()> {
     let cli = Cli::parse();
-    let run_mode = if let Some(ExecServerSubcommand::Forward(args)) = cli.command.clone() {
-        if cli.remote.is_some() || cli.aws_sigv4 {
-            anyhow::bail!("forward cannot be combined with top-level --remote or --aws-sigv4");
-        }
-        RunMode::Forward(args)
-    } else if let Some(base_url) = cli.remote.clone() {
-        let environment_id = cli
-            .environment_id
-            .clone()
-            .context("--remote requires --environment-id")?;
-        let auth = if cli.aws_sigv4 {
-            if cli.remote_transport != RemoteTransportArg::Direct {
-                anyhow::bail!("--aws-sigv4 requires --remote-transport direct");
-            }
-            RemoteAuth::AwsSigV4 {
-                profile: cli.aws_profile.clone(),
-                region: cli.aws_region.clone(),
-                service: cli.aws_service.clone(),
-            }
-        } else {
-            let token = match cli.registry_enrollment.as_ref() {
-                Some(path) => read_registry_enrollment(path)?,
-                None => cli.registry_token.clone().context(
-                    "--remote requires --registry-token, --registry-enrollment, or NOVA_EXEC_SERVER_REGISTRY_TOKEN",
-                )?,
-            };
-            RemoteAuth::NovaToken(token)
-        };
-        RunMode::Remote {
-            base_url,
-            environment_id,
-            transport: cli.remote_transport,
-            auth,
-        }
-    } else {
-        RunMode::Local
-    };
+    let run_mode = resolve_run_mode(&cli)?;
 
     // 对位 codex 39f4277087 exec_server_command.rs：鉴权旗标组先折叠成
     // settings（组合非法在此即报错）；默认 None = 无鉴权，保持现状。
     let websocket_auth = cli.websocket_auth.try_into_settings()?;
+    // 对位 codex 0.172 exec_server_command.rs：WS listener 鉴权只承载本地
+    // 监听；与 --remote/forward 同用会被静默丢弃，必须显式拒绝。
+    if websocket_auth.config.is_some() && (cli.remote.is_some() || cli.command.is_some()) {
+        anyhow::bail!("WebSocket listener auth cannot be used with --remote or forward");
+    }
 
     // 遥测装配：executor 配置根 config.toml 的 [otel] 段配了 metrics 出口则
     // 装全局 provider（对位 codex build_provider 的配置→装配形状）；
@@ -520,20 +595,28 @@ async fn run_server() -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let executor_linux_sandbox_exe = cli.executor_linux_sandbox_exe;
-    let runtime_paths = ExecServerRuntimePaths::new(executor_self_exe, executor_linux_sandbox_exe)?
-        .with_linux_sandbox_pid_namespace(cli.linux_sandbox_pid_namespace)
-        .with_proxy_private_ips_via_upstream(cli.proxy_private_ips_via_upstream);
+    let mut runtime_paths =
+        ExecServerRuntimePaths::new(executor_self_exe, executor_linux_sandbox_exe)?
+            .with_linux_sandbox_pid_namespace(cli.linux_sandbox_pid_namespace)
+            .with_linux_sandbox_transparent_tcp(cli.linux_sandbox_transparent_tcp)
+            .with_proxy_private_ips_via_upstream(cli.proxy_private_ips_via_upstream);
+    runtime_paths.tcp_upstream_proxy = cli.tcp_upstream_proxy.clone();
     #[cfg(target_os = "macos")]
-    let runtime_paths =
-        runtime_paths.with_allowed_symlinked_nova_home(allowed_symlinked_nova_home_from_config());
+    let runtime_paths = runtime_paths.with_allowed_symlinked_nova_home(
+        nova_exec_server_utils_home_dir::allowed_symlinked_nova_home_from_config(),
+    );
 
     let result = match run_mode {
         RunMode::Local => {
             // 本地模式：WS 回环 / stdio 承载；入站鉴权机制在、默认关。
-            let parent_stdin_leash = cli.exit_on_stdin_close && !cli.listen.starts_with("stdio");
+            let listen = cli
+                .listen
+                .clone()
+                .unwrap_or_else(|| nova_exec_server::DEFAULT_LISTEN_URL.to_string());
+            let parent_stdin_leash = cli.exit_on_stdin_close && !listen.starts_with("stdio");
             run_until_shutdown(
                 run_main_with_telemetry(
-                    &cli.listen,
+                    &listen,
                     runtime_paths,
                     telemetry,
                     nova_exec_server_http_client::HttpClientFactory::new(
@@ -588,6 +671,10 @@ async fn run_server() -> Result<()> {
             )?
             .with_telemetry(telemetry);
             config.request_dispatch_mode = cli.request_dispatch_mode;
+            // 对位 codex 0.172：name 与 dispatch 在 remote/forward 分派前统一收尾。
+            if let Some(name) = cli.name.clone() {
+                config.name = name;
+            }
             run_until_shutdown(
                 async move {
                     nova_exec_server::run_remote_environment_until_shutdown(
@@ -604,22 +691,54 @@ async fn run_server() -> Result<()> {
             )
             .await
         }
-        RunMode::Forward(args) => {
-            let auth = nova_exec_server::RegistryBearerAuth::shared(&args.registry_token)?;
-            let config = nova_exec_server::RemoteEnvironmentConfig::new(
-                args.remote,
-                args.environment_id,
+        RunMode::Forward {
+            connect,
+            base_url,
+            environment_id,
+            auth,
+        } => {
+            // 与顶层远程模式同一 auth 解析（对位 codex 0.172：forward 共享
+            // 顶层 remote 配置，含 SigV4 鉴权路径）。
+            let auth = match auth {
+                RemoteAuth::NovaToken(token) => {
+                    nova_exec_server::RegistryBearerAuth::shared(&token)?
+                }
+                RemoteAuth::AwsSigV4 {
+                    profile,
+                    region,
+                    service,
+                } => {
+                    aws_auth::aws_sigv4_auth_provider(
+                        nova_exec_server_aws_auth::AwsAuthConfig {
+                            profile,
+                            region,
+                            service,
+                        },
+                        nova_exec_server_http_client::HttpClientFactory::new(
+                            nova_exec_server_http_client::OutboundProxyPolicy::ReqwestDefault,
+                        ),
+                    )
+                    .await?
+                }
+            };
+            let mut config = nova_exec_server::RemoteEnvironmentConfig::new(
+                base_url,
+                environment_id,
                 auth,
                 nova_exec_server_http_client::HttpClientFactory::new(
                     nova_exec_server_http_client::OutboundProxyPolicy::ReqwestDefault,
                 ),
             )?
             .with_telemetry(telemetry);
+            config.request_dispatch_mode = cli.request_dispatch_mode;
+            if let Some(name) = cli.name.clone() {
+                config.name = name;
+            }
             run_until_shutdown(
                 async move {
                     nova_exec_server::run_remote_environment_forward_until_shutdown(
                         config,
-                        args.connect,
+                        connect,
                         std::future::pending(),
                     )
                     .await
@@ -760,6 +879,364 @@ fn lock_file_exclusive(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+mod exec_server_args_tests {
+    use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(["nova-exec-server"].into_iter().chain(args.iter().copied()))
+            .expect("parse executor arguments")
+    }
+
+    #[test]
+    fn defaults_preserve_local_and_noise_modes() {
+        assert!(matches!(resolve_run_mode(&parse(&[])), Ok(RunMode::Local)));
+        let cli = parse(&[
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--registry-token",
+            "token",
+        ]);
+        assert!(matches!(
+            resolve_run_mode(&cli),
+            Ok(RunMode::Remote {
+                transport: RemoteTransportArg::Noise,
+                auth: RemoteAuth::NovaToken(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn parses_direct_aws_options() {
+        // 对位 codex 0.172 exec_server_parses_direct_aws_options：默认 profile /
+        // region 为 None，service 缺省 execute-api。
+        let cli = parse(&[
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--remote-transport",
+            "direct",
+            "--aws-sigv4",
+        ]);
+        assert!(matches!(
+            resolve_run_mode(&cli),
+            Ok(RunMode::Remote {
+                transport: RemoteTransportArg::Direct,
+                auth: RemoteAuth::AwsSigV4 { .. },
+                ..
+            })
+        ));
+        assert_eq!(cli.aws_profile.as_deref(), None);
+        assert_eq!(cli.aws_region.as_deref(), None);
+        assert_eq!(cli.aws_service, "execute-api");
+
+        let cli = parse(&[
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--remote-transport",
+            "direct",
+            "--aws-sigv4",
+            "--aws-profile",
+            "development",
+            "--aws-region",
+            "us-west-2",
+            "--aws-service",
+            "bedrock-mantle",
+        ]);
+        assert!(matches!(
+            resolve_run_mode(&cli),
+            Ok(RunMode::Remote {
+                transport: RemoteTransportArg::Direct,
+                auth: RemoteAuth::AwsSigV4 { .. },
+                ..
+            })
+        ));
+        assert_eq!(cli.aws_profile.as_deref(), Some("development"));
+        assert_eq!(cli.aws_region.as_deref(), Some("us-west-2"));
+        assert_eq!(cli.aws_service, "bedrock-mantle");
+    }
+
+    #[test]
+    fn sigv4_does_not_enable_aws_auth_for_noise() {
+        for options in [vec![], vec!["--remote-transport", "noise"]] {
+            let mut args = vec![
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--aws-sigv4",
+            ];
+            args.extend(options);
+            let error = resolve_run_mode(&parse(&args)).expect_err("Noise auth is unchanged");
+            assert_eq!(
+                error.to_string(),
+                "--aws-sigv4 requires --remote-transport direct"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_auth_options_require_registration_arguments() {
+        for options in [
+            vec!["--remote-transport", "direct"],
+            vec!["--remote-transport", "noise"],
+            vec!["--aws-sigv4"],
+            // 对位上游冲突矩阵：aws 子选项单独给同样缺依赖（requires aws_sigv4）。
+            vec!["--aws-profile", "development"],
+            vec!["--aws-region", "us-west-2"],
+            vec!["--aws-service", "execute-api"],
+            vec!["--registry-token", "token"],
+            vec!["--registry-enrollment", "enrollment.json"],
+            vec!["--remote", "https://registry.example.com"],
+        ] {
+            let error = Cli::try_parse_from(["nova-exec-server"].into_iter().chain(options))
+                .expect_err("require remote URL and environment ID");
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        }
+    }
+
+    #[test]
+    fn forward_shares_top_level_remote_options() {
+        // 对位 codex 0.172 exec_server_forward_parses_shared_remote_options：
+        // remote 选项组是 global 参数，出现在 forward 前后都解析到顶层字段。
+        let cli = parse(&[
+            "forward",
+            "--connect",
+            "ws://127.0.0.1:8765",
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--registry-token",
+            "token",
+            "--name",
+            "forwarded",
+        ]);
+        assert!(matches!(
+            &cli.command,
+            Some(ExecServerSubcommand::Forward { connect })
+                if connect == "ws://127.0.0.1:8765"
+        ));
+        assert_eq!(cli.remote.as_deref(), Some("https://registry.example.com"));
+        assert_eq!(cli.environment_id.as_deref(), Some("env-1"));
+        assert_eq!(cli.registry_token.as_deref(), Some("token"));
+        assert_eq!(cli.name.as_deref(), Some("forwarded"));
+        assert!(matches!(
+            resolve_run_mode(&cli),
+            Ok(RunMode::Forward {
+                connect,
+                auth: RemoteAuth::NovaToken(_),
+                ..
+            }) if connect == "ws://127.0.0.1:8765"
+        ));
+    }
+
+    #[test]
+    fn direct_forwarding_remains_rejected() {
+        // 对位 codex 0.172 exec_server_direct_forwarding_remains_rejected。
+        let cli = parse(&[
+            "forward",
+            "--connect",
+            "ws://127.0.0.1:8765",
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--remote-transport",
+            "direct",
+            "--aws-sigv4",
+            "--aws-profile",
+            "development",
+            "--aws-region",
+            "us-west-2",
+            "--aws-service",
+            "bedrock-mantle",
+        ]);
+        let error = resolve_run_mode(&cli).expect_err("Direct forwarding is unsupported");
+        assert_eq!(
+            error.to_string(),
+            "direct exec-server transport does not support forwarding"
+        );
+    }
+
+    #[test]
+    fn help_documents_executor_options() {
+        let help = Cli::command().render_help().to_string();
+        for option in [
+            "--remote-transport",
+            "--concurrent-requests",
+            "--registry-token",
+            "--aws-sigv4",
+            "--listen",
+        ] {
+            assert!(help.contains(option), "missing {option}: {help}");
+        }
+        assert!(help.contains("[default: 1]") || help.contains("default: 1"));
+    }
+
+    #[test]
+    fn remote_listen_requires_noise_transport_and_no_forward() {
+        // 对位上游 validate_remote_transport 的 remote --listen 校验：
+        // Direct+--listen 拒绝；forward+--listen 拒绝；Noise+ws://IP:PORT 放行。
+        let error = resolve_run_mode(&parse(&[
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--remote-transport",
+            "direct",
+            "--aws-sigv4",
+            "--listen",
+            "ws://127.0.0.1:0",
+        ]))
+        .expect_err("direct transport cannot combine with --listen");
+        assert_eq!(
+            error.to_string(),
+            "remote --listen requires ws://IP:PORT, Noise transport, and no forward"
+        );
+
+        let error = resolve_run_mode(&parse(&[
+            // listen 非 global——只能出现在 forward 之前（顶层），forward 后是
+            // UnknownArgument（与上游同形态）。顶层 listen + forward 的组合由
+            // resolve_run_mode 的 remote_listen 校验拒绝。
+            "--listen",
+            "ws://127.0.0.1:0",
+            "forward",
+            "--connect",
+            "ws://127.0.0.1:8765",
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--registry-token",
+            "token",
+        ]))
+        .expect_err("forward cannot combine with --listen");
+        assert_eq!(
+            error.to_string(),
+            "remote --listen requires ws://IP:PORT, Noise transport, and no forward"
+        );
+
+        assert!(matches!(
+            resolve_run_mode(&parse(&[
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--registry-token",
+                "token",
+                "--listen",
+                "ws://127.0.0.1:0",
+            ])),
+            Ok(RunMode::Remote { .. })
+        ));
+    }
+
+    #[test]
+    fn registry_auth_sources_conflict_across_forward_sides() {
+        // 对位 codex 0.172 validate_remote_transport 的手工冲突校验：global
+        // 参数分置 forward 两侧时 Clap 只在各自侧检查，resolve_run_mode 必须
+        // 统一拒绝（此前 enrollment 静默压过 token）。
+        for args in [
+            // 对位实测形态：global 参数允许在顶层与子命令各给一次——
+            // remote/environment-id 两侧各给一份后 requires 均满足，token 在
+            // forward 前、enrollment 在 forward 后，Clap conflicts_with 跨侧
+            // 不生效，只能由 resolve_run_mode 的手工冲突校验裁决。
+            vec![
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--registry-token",
+                "token",
+                "forward",
+                "--connect",
+                "ws://127.0.0.1:8765",
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--registry-enrollment",
+                "enrollment.json",
+            ],
+            // 镜像：enrollment 在 forward 前，token 在 forward 后。
+            vec![
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--registry-enrollment",
+                "enrollment.json",
+                "forward",
+                "--connect",
+                "ws://127.0.0.1:8765",
+                "--remote",
+                "https://registry.example.com",
+                "--environment-id",
+                "env-1",
+                "--registry-token",
+                "token",
+            ],
+        ] {
+            let error = resolve_run_mode(&parse(&args)).expect_err("conflicting auth sources");
+            assert_eq!(
+                error.to_string(),
+                "--registry-token cannot be used with --registry-enrollment"
+            );
+        }
+    }
+
+    #[test]
+    fn aws_sigv4_conflicts_with_registry_auth_sources() {
+        let error = resolve_run_mode(&parse(&[
+            "--remote",
+            "https://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--remote-transport",
+            "direct",
+            "--aws-sigv4",
+            "--registry-token",
+            "token",
+        ]))
+        .expect_err("aws and registry token conflict");
+        assert_eq!(
+            error.to_string(),
+            "--aws-sigv4 cannot be used with --registry-token or --registry-enrollment"
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_flag_tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn parses_transparent_tcp_and_trusted_upstream() {
+        let cli = Cli::try_parse_from([
+            "nova-exec-server",
+            "--linux-sandbox-transparent-tcp",
+            "--tcp-upstream-proxy",
+            "127.0.0.1:43128",
+        ])
+        .expect("parse transparent TCP flags");
+        assert!(cli.linux_sandbox_transparent_tcp);
+        assert_eq!(
+            cli.tcp_upstream_proxy,
+            Some("127.0.0.1:43128".parse().expect("valid upstream"))
+        );
+    }
+}
+
+#[cfg(test)]
 mod registry_enrollment_tests {
     use super::Cli;
     use super::read_registry_enrollment;
@@ -834,22 +1311,43 @@ mod linux_alias_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod symlink_config_tests {
-    use super::allow_symlinked_nova_home_enabled;
+// symlink 宽松项解析测试随 allowed_symlinked_nova_home_from_config 迁入
+// nova-exec-server-utils-home-dir（symlink_opt_out_tests），此处不再保留副本。
 
+#[cfg(test)]
+mod secure_transport_cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(["nova-exec-server"].into_iter().chain(args.iter().copied()))
+            .expect("parse executor arguments")
+    }
+
+    // 对位上游 executor_credentials_require_https_or_loopback：生产 remote
+    // 模式（CLI 入口）拒绝非回环明文 Registry URL。
     #[test]
-    fn parses_symlink_opt_out_flag() {
-        assert!(allow_symlinked_nova_home_enabled(
-            "allow_symlinked_nova_home = true\n"
+    fn remote_rejects_plaintext_non_loopback_registry() {
+        let error = resolve_run_mode(&parse(&[
+            "--remote",
+            "http://registry.example.com",
+            "--environment-id",
+            "env-1",
+            "--registry-token",
+            "token",
+        ]))
+        .expect_err("plaintext non-loopback registry must be rejected");
+        assert!(error.to_string().contains("require HTTPS or a loopback"));
+
+        assert!(matches!(
+            resolve_run_mode(&parse(&[
+                "--remote",
+                "http://127.0.0.1:8787",
+                "--environment-id",
+                "env-1",
+                "--registry-token",
+                "token",
+            ])),
+            Ok(RunMode::Remote { .. })
         ));
-        assert!(!allow_symlinked_nova_home_enabled(
-            "allow_symlinked_nova_home = false\n"
-        ));
-        assert!(!allow_symlinked_nova_home_enabled(
-            "allow_symlinked_nova_home = \"yes\"\n"
-        ));
-        assert!(!allow_symlinked_nova_home_enabled("[otel]\n"));
-        assert!(!allow_symlinked_nova_home_enabled("not valid toml"));
     }
 }

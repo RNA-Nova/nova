@@ -29,7 +29,9 @@ impl EnvironmentManager {
         let client =
             LazyRemoteExecServerClient::from_connected(client, http_client_factory.clone());
         let environment = Arc::new(Environment::remote_with_client(
-            client, /*local_runtime_paths*/ None,
+            client,
+            /*local_runtime_paths*/ None,
+            (),
         ));
         Ok(Self {
             default_environment: Some(environment_id.clone()),

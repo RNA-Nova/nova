@@ -50,3 +50,17 @@ def test_missing_non_fd_binary_does_not_use_source_build(monkeypatch, tmp_path):
         assert "rg is required" in str(exc)
     else:
         raise AssertionError("missing rg should fail")
+
+
+def test_cargo_target_dir_matches_cargo_resolution(monkeypatch, tmp_path):
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    assert build_package.cargo_target_dir() == build_package.WORKSPACE_ROOT / "target"
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", "custom-target")
+    assert (
+        build_package.cargo_target_dir()
+        == build_package.WORKSPACE_ROOT / "custom-target"
+    )
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path))
+    assert build_package.cargo_target_dir() == tmp_path

@@ -67,8 +67,6 @@ impl ChildTerminator for PipeChildTerminator {
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        // 对位 codex d6fb836f31：member fallback 已合入 kill_process_group 本体，
-        // 此处删除 macOS 专用分支，收敛为单一 unix 调用（同上游 pipe.rs hunk）。
         #[cfg(unix)]
         {
             crate::process_group::kill_process_group(self.process_group_id)
@@ -148,8 +146,6 @@ async fn spawn_process_with_stdin_mode(
     #[cfg(not(unix))]
     let _ = inherited_fds;
 
-    // 对位 codex origin/main（spawn 管线批）：改走共享 child_command::Command
-    // 启动器（会话/描述符策略 + ReapOnly 托管回收），Linux 优先经 spawn helper。
     let mut command = Command::new(program);
     #[cfg(unix)]
     if let Some(arg0) = arg0 {
@@ -246,21 +242,6 @@ async fn spawn_process_with_stdin_mode(
             read_output_stream(BufReader::new(stderr), stderr_tx).await;
         })
     });
-    let mut reader_abort_handles = Vec::new();
-    if let Some(handle) = stdout_handle.as_ref() {
-        reader_abort_handles.push(handle.abort_handle());
-    }
-    if let Some(handle) = stderr_handle.as_ref() {
-        reader_abort_handles.push(handle.abort_handle());
-    }
-    let reader_handle = tokio::spawn(async move {
-        if let Some(handle) = stdout_handle {
-            let _ = handle.await;
-        }
-        if let Some(handle) = stderr_handle {
-            let _ = handle.await;
-        }
-    });
 
     let (exit_tx, exit_rx) = oneshot::channel::<i32>();
     let exit_status = Arc::new(AtomicBool::new(false));
@@ -302,8 +283,8 @@ async fn spawn_process_with_stdin_mode(
             #[cfg(unix)]
             process_group_id,
         }),
-        reader_handle,
-        reader_abort_handles,
+        stdout_handle,
+        stderr_handle,
         writer_handle,
         wait_handle,
         exit_status,

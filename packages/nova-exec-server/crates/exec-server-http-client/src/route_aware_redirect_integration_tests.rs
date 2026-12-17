@@ -45,7 +45,7 @@ async fn route_aware_pool_re_resolves_redirects_and_logs_only_final_outcome() {
             })
             .with_filter(
                 tracing_subscriber::filter::Targets::new()
-                    .with_target("nova_exec_server_http_client", tracing::Level::TRACE),
+                    .with_target("nova_http_client", tracing::Level::TRACE),
             ),
     );
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -98,10 +98,10 @@ fn spawn_response(
                 Err(error) => panic!("HTTP listener should accept: {error}"),
             }
         };
-        // macOS 的 accept 会继承 listener 的 O_NONBLOCK（Linux 不继承）：显式回到阻塞模式
+        // Accepted sockets inherit the listener's nonblocking mode on macOS.
         stream
             .set_nonblocking(false)
-            .expect("HTTP stream should become blocking");
+            .expect("set accepted stream blocking");
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("read timeout");

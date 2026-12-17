@@ -23,6 +23,9 @@ use std::io;
 
 use tokio::process::Child;
 
+pub const CANCELLATION_TERMINATION_GRACE_PERIOD: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
 #[cfg(target_os = "linux")]
 /// Ensure the child receives SIGTERM when the original parent dies.
 ///

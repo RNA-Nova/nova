@@ -58,7 +58,12 @@ def main() -> None:
         if spec.is_linux:
             packages.append("nova-exec-server-linux-sandbox")
         if spec.is_windows:
-            packages.append("nova-exec-server-windows-sandbox")
+            packages.extend(
+                [
+                    "nova-exec-server-windows-sandbox",
+                    "nova-exec-server-windows-sandbox-service",
+                ]
+            )
         command = ["cargo", "build", "--release", "--target", spec.target]
         for package in packages:
             command.extend(["-p", package])
@@ -70,9 +75,7 @@ def main() -> None:
         )
 
     def cargo_binary(stem: str) -> Path:
-        return (
-            WORKSPACE_ROOT / "target" / spec.target / "release" / spec.binary_name(stem)
-        )
+        return cargo_target_dir() / spec.target / "release" / spec.binary_name(stem)
 
     cache_dir = WORKSPACE_ROOT / "target" / "dotslash-cache"
     inputs = PackageInputs(
@@ -101,14 +104,22 @@ def main() -> None:
 
     print(f"package directory: {package_dir}")
     if not args.no_archive:
+        # Apple notarytool 不接受 tar.gz；macOS 与 Windows 均发布 zip。
         archive_name = (
-            f"{package_dir.name}.zip"
-            if spec.is_windows
-            else f"{package_dir.name}.tar.gz"
+            f"{package_dir.name}.tar.gz" if spec.is_linux else f"{package_dir.name}.zip"
         )
         archive_path = create_archive(package_dir, package_dir.parent / archive_name)
         print(f"archive: {archive_path}")
         print(f"sha256: {sha256_file(archive_path)}")
+
+
+def cargo_target_dir() -> Path:
+    """与 Cargo 一致解析 CARGO_TARGET_DIR；相对路径以 workspace 为基准。"""
+    configured = os.environ.get("CARGO_TARGET_DIR")
+    if configured is None:
+        return WORKSPACE_ROOT / "target"
+    path = Path(configured)
+    return path if path.is_absolute() else WORKSPACE_ROOT / path
 
 
 def resolve_packaged_binary(

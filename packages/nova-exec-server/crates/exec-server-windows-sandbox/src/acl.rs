@@ -109,6 +109,14 @@ pub unsafe fn fetch_dacl_handle(path: &Path) -> Result<(*mut ACL, *mut c_void)> 
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .with_context(|| format!("open ACL target {}", path.display()))?;
+    unsafe { fetch_dacl_from_handle(&handle, path) }
+}
+
+/// The returned descriptor owns the DACL and must be freed with LocalFree.
+pub(crate) unsafe fn fetch_dacl_from_handle(
+    handle: &impl AsRawHandle,
+    path: &Path,
+) -> Result<(*mut ACL, *mut c_void)> {
     let mut p_sd: *mut c_void = std::ptr::null_mut();
     let mut p_dacl: *mut ACL = std::ptr::null_mut();
     let code = GetSecurityInfo(
@@ -546,8 +554,6 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
     access_mode: ACCESS_MODE,
     inheritance: u32,
 ) -> Result<bool> {
-    // 对位 codex dd12f892f1：MAXIMUM_ALLOWED 打开仅限需要阻断子 ACL 传播的目录；
-    // 对活跃 EXE/DLL 文件会请求导致共享冲突的访问
     // Only directories need MAXIMUM_ALLOWED to suppress child ACL propagation.
     // On active EXE/DLL files, it can request access that causes sharing violations.
     let directory = if inheritance == 0
@@ -562,14 +568,12 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
-                // 对位 codex dd178bb7ca：context 带上请求的访问权限
                 .context("open ACL target for root-only update (MAXIMUM_ALLOWED)")?,
         )
     } else {
         None
     };
     // A root-only grant must preserve existing permissions and deny ACEs.
-    // 对位 codex dd12f892f1：判定从 `directory.is_some()` 改为 `inheritance == 0`
     let access_mode = if inheritance == 0 {
         GRANT_ACCESS
     } else {
@@ -621,7 +625,6 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
             continue;
         }
         if !dacl_allow_mask_needs_refresh(p_dacl, *sid, allow_mask, disallow_mask)
-            // 对位 codex dd12f892f1：空 DACL 跳过条件从 `directory.is_some()` 改为 `inheritance == 0`
             || inheritance == 0 && p_dacl.is_null()
         {
             continue;
@@ -655,7 +658,6 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
         if code2 != ERROR_SUCCESS {
             return Err(anyhow!("SetEntriesInAclW failed: {code2}"));
         }
-        // 对位 codex dd12f892f1：注释同步——文件与可继承目录授权都按需请求 ACL 写访问
         // For files and inheriting directory grants, request ACL-write access only
         // when an update is needed. Use the same long-path support as the read handle.
         let handle = match directory {
@@ -666,7 +668,6 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
-                // 对位 codex dd178bb7ca：context 带上请求的访问权限
                 .context("open ACL target for update (READ_CONTROL | WRITE_DAC)")?,
         };
         let code3 = SetSecurityInfo(
@@ -917,7 +918,6 @@ unsafe fn add_deny_ace(path: &Path, psid: *mut c_void, kind: DenyAceKind) -> Res
             if deny_ace_already_present(&read_handle, path, psid, kind)? {
                 return Ok(false);
             }
-            // 对位 codex dd178bb7ca：context 带上请求的访问权限
             return Err(write_error)
                 .context("open deny ACL target for update (READ_CONTROL | WRITE_DAC)");
         }
@@ -1113,9 +1113,9 @@ pub unsafe fn allow_null_device(psid: *mut c_void) {
         std::ptr::null_mut(),
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
-        0,
+        std::ptr::null_mut(),
     );
-    if h == 0 || h == INVALID_HANDLE_VALUE {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
         return;
     }
     let mut p_sd: *mut c_void = std::ptr::null_mut();

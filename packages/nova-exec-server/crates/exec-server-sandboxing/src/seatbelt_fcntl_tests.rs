@@ -1,5 +1,4 @@
 //! Exercise mutating fcntls through read-only descriptors in actual Seatbelt children.
-//! （对位 codex 04e4d2b40f `sandboxing/src/seatbelt_fcntl_tests.rs`）
 
 #![cfg(target_os = "macos")]
 
@@ -19,8 +18,8 @@ use std::path::Path;
 use std::process::Command;
 
 const F_MAKECOMPRESSED: libc::c_int = 80;
-const FIXTURE_ENV: &str = "NOVA_SEATBELT_FCNTL_FIXTURE";
-const EXPECTATION_ENV: &str = "NOVA_SEATBELT_FCNTL_EXPECTATION";
+const FIXTURE_ENV: &str = "CODEX_SEATBELT_FCNTL_FIXTURE";
+const EXPECTATION_ENV: &str = "CODEX_SEATBELT_FCNTL_EXPECTATION";
 const TRANSFER_UNSUPPORTED: &str = "F_TRANSFEREXTENTS positive control unsupported";
 const FILES: [&str; 3] = ["canary", "workspace/donor", "receiver"];
 
@@ -114,8 +113,6 @@ fn restricted_policies_deny_mutating_fcntls_through_read_only_descriptors() {
             sandbox_policy_cwd: &workspace,
             enforce_managed_network: false,
             managed_network: None,
-            environment_id: None,
-            network: None,
             extra_allow_unix_sockets: &[],
         })
         .expect("generated Seatbelt arguments");

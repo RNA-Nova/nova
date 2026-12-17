@@ -1,5 +1,4 @@
-//! 在真实 Seatbelt 子进程中验证托管网络限制（整文件对位 codex 37eaae6eeb
-//! `sandboxing/src/seatbelt_network_tests.rs`；crate 名与依赖路径适配 nova）。
+//! Exercise managed network restrictions in an actual Seatbelt child.
 
 #![cfg(target_os = "macos")]
 
@@ -42,17 +41,12 @@ fn managed_local_binding_does_not_allow_external_dns() {
         sandbox_policy_cwd: workspace.path(),
         enforce_managed_network: true,
         managed_network: Some(&managed_network),
-        environment_id: None,
-        network: None,
         extra_allow_unix_sockets: &[],
     })
     .expect("generated Seatbelt arguments");
     let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
         .args(args)
-        .env(
-            "NOVA_EXEC_SERVER_TEST_DNS_PROXY_ADDRESS",
-            proxy_address.to_string(),
-        )
+        .env("CODEX_TEST_DNS_PROXY_ADDRESS", proxy_address.to_string())
         .output()
         .expect("run managed DNS probe");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -69,7 +63,7 @@ fn managed_local_binding_does_not_allow_external_dns() {
 #[test]
 #[ignore = "executed by the parent test inside Seatbelt"]
 fn external_dns_child() {
-    let Ok(proxy_address) = std::env::var("NOVA_EXEC_SERVER_TEST_DNS_PROXY_ADDRESS") else {
+    let Ok(proxy_address) = std::env::var("CODEX_TEST_DNS_PROXY_ADDRESS") else {
         return;
     };
     TcpStream::connect(proxy_address).expect("managed proxy remains reachable");

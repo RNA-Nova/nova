@@ -126,7 +126,7 @@ async fn tungstenite_default_tls_mode_ignores_invalid_custom_ca_in_a_subprocess(
         }
         command
             .env(
-                "NOVA_EXEC_SERVER_CA_CERTIFICATE",
+                "NOVA_CA_CERTIFICATE",
                 "/nova-websocket-client-nonexistent-custom-ca.pem",
             )
             .env(

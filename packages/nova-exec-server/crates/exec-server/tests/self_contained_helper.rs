@@ -1,7 +1,7 @@
 //! 不传 `--executor-linux-sandbox-exe` 时，nova-exec-server 经软链别名 +
 //! argv0 分派自我分身当 Linux 沙箱 helper 的 e2e 实证
-//! （对位 codex 39f4277087 arg0 自别名形态；裁点：无跨进程锁，进程私有
-//! TempDir）。
+//! （对位 codex 39f4277087 arg0 自别名形态；别名目录经 main.rs 的 .lock +
+//! flock 跨进程互斥与按龄清理——此前"无跨进程锁"注释已过期）。
 #![cfg(target_os = "linux")]
 
 use std::process::Stdio;

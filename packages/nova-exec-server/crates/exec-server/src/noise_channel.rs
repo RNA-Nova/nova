@@ -31,6 +31,7 @@ pub use nova_exec_server_relay_protocol::NoiseChannelPublicKey;
 
 /// Identifies the handshake pattern and algorithms used by this channel.
 const PROLOGUE_DOMAIN: &[u8] = b"nova-exec-server-relay-noise/v1";
+const REGISTRY_AUTH_REJECTED: &[u8] = b"nova-registry-authentication-rejected/v1";
 
 type Handshake = HybridHandshake<X25519, MlKem768, MlKem768, AesGcm, Sha256>;
 type Transport = TransportState<AesGcm, Sha256>;
@@ -134,6 +135,9 @@ impl InitiatorHandshake {
         let overhead = self.handshake.get_next_message_overhead()?;
         let mut payload = vec![0u8; response.len().saturating_sub(overhead)];
         let payload_len = self.handshake.read_message(response, &mut payload)?;
+        if &payload[..payload_len] == REGISTRY_AUTH_REJECTED {
+            return Err(NoiseChannelError::RegistryAuthenticationRejected);
+        }
         if payload_len != 0 {
             return Err(NoiseChannelError::InvalidMessage(
                 "handshake response payload must be empty",
@@ -203,6 +207,18 @@ impl PendingResponderHandshake {
             response,
         ))
     }
+
+    /// Authenticate a terminal registry 401 to the harness without authorizing
+    /// its key or constructing a transport. Older peers reject nonempty payloads.
+    pub(crate) fn reject_registry_authentication(mut self) -> Result<Vec<u8>, NoiseChannelError> {
+        let overhead = self.handshake.get_next_message_overhead()?;
+        let mut response = vec![0u8; overhead + REGISTRY_AUTH_REJECTED.len()];
+        let response_len = self
+            .handshake
+            .write_message(REGISTRY_AUTH_REJECTED, &mut response)?;
+        response.truncate(response_len);
+        Ok(response)
+    }
 }
 
 /// Established channel with independent implicit send and receive nonces.
@@ -270,6 +286,8 @@ fn ensure_noise_frame_len(
 
 #[derive(Debug, thiserror::Error)]
 pub enum NoiseChannelError {
+    #[error("environment registry authentication rejected")]
+    RegistryAuthenticationRejected,
     #[error("Noise channel key generation failed: {0}")]
     KeyGeneration(String),
     #[error("invalid Noise channel public key: {0}")]

@@ -1,14 +1,43 @@
 //! Shared inventory entries and filesystem facts, independent of any checker.
-//! （对位 codex 3342ee8c07 / c2eb1f42a0 `sandbox_integrity/dependencies.rs`）
 
+use nova_exec_server_sandboxing::SandboxIntegrityRequest;
 use nova_exec_server_utils_absolute_path::AbsolutePathBuf;
+use nova_exec_server_utils_path_uri::PathUri;
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashMap;
+#[cfg(not(target_os = "macos"))]
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 
 pub(super) type Dependency = (&'static str, io::Result<PathBuf>);
 
-/// 依赖目标的文件系统事实（对位 codex c2eb1f42a0 `DependencyTarget`）。
+/// Inputs retained by the blocking worker. Seatbelt checks fixed paths and uses only the policy cwd.
+pub(super) struct IntegrityCommand {
+    pub(super) sandbox_policy_cwd: PathUri,
+    #[cfg(not(target_os = "macos"))]
+    pub(super) cwd: PathUri,
+    #[cfg(not(target_os = "macos"))]
+    pub(super) launcher: Option<OsString>,
+    #[cfg(not(target_os = "macos"))]
+    pub(super) env: HashMap<String, String>,
+}
+
+impl From<SandboxIntegrityRequest<'_>> for IntegrityCommand {
+    fn from(request: SandboxIntegrityRequest<'_>) -> Self {
+        Self {
+            sandbox_policy_cwd: request.sandbox_policy_cwd.clone(),
+            #[cfg(not(target_os = "macos"))]
+            cwd: request.cwd.clone(),
+            #[cfg(not(target_os = "macos"))]
+            launcher: request.launcher.map(OsString::from),
+            #[cfg(not(target_os = "macos"))]
+            env: request.env.clone(),
+        }
+    }
+}
+
 pub(super) struct DependencyTarget {
     pub path: AbsolutePathBuf,
     pub metadata: fs::Metadata,
@@ -26,18 +55,14 @@ impl DependencyTarget {
     }
 }
 
-/// 当前可执行文件（nova 侧为 nova-exec-server 自身；对位 codex 的 `codex_executable`，
-/// 依赖标签按 nova 改名纪律从 "codex" 改为 "nova"）。
-pub(super) fn nova_executable() -> Dependency {
-    ("nova", std::env::current_exe())
+pub(super) fn executor_executable() -> Dependency {
+    ("executor", std::env::current_exe())
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub(super) fn nova_and_launcher_dependencies(
-    request: &nova_exec_server_sandboxing::SandboxExecRequest,
-) -> Vec<Dependency> {
-    let mut dependencies = vec![nova_executable()];
-    if let Some(exe) = request.command.first() {
+pub(super) fn executor_and_launcher_dependencies(request: &IntegrityCommand) -> Vec<Dependency> {
+    let mut dependencies = vec![executor_executable()];
+    if let Some(exe) = request.launcher.as_deref() {
         dependencies.push(("sandbox_launcher", Ok(PathBuf::from(exe))));
     }
     dependencies

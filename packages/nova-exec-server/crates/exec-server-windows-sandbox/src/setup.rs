@@ -505,7 +505,7 @@ impl SandboxUsersFile {
     }
 }
 
-fn is_elevated() -> Result<bool> {
+pub(crate) fn is_elevated() -> Result<bool> {
     unsafe {
         let mut administrators_group: *mut c_void = std::ptr::null_mut();
         let ok = AllocateAndInitializeSid(
@@ -528,7 +528,11 @@ fn is_elevated() -> Result<bool> {
             ));
         }
         let mut is_member = 0i32;
-        let check = CheckTokenMembership(0, administrators_group, &mut is_member as *mut _);
+        let check = CheckTokenMembership(
+            std::ptr::null_mut(),
+            administrators_group,
+            &mut is_member as *mut _,
+        );
         FreeSid(administrators_group as *mut _);
         if check == 0 {
             return Err(anyhow!("CheckTokenMembership failed: {}", GetLastError()));
@@ -777,11 +781,11 @@ pub(crate) const PROXY_ENV_KEYS: &[&str] = &[
     "ws_proxy",
     "wss_proxy",
 ];
-const ALLOW_LOCAL_BINDING_ENV_KEY: &str = "NOVA_EXEC_SERVER_NETWORK_ALLOW_LOCAL_BINDING";
+const ALLOW_LOCAL_BINDING_ENV_KEY: &str = "NOVA_NETWORK_ALLOW_LOCAL_BINDING";
 // Internal wire format shared with network-proxy/src/proxy.rs. The value is a comma-separated,
 // sorted list of non-zero loopback proxy ports used only when computing the Windows offline
 // sandbox setup marker.
-const WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY: &str = "NOVA_EXEC_SERVER_WINDOWS_SANDBOX_PROXY_PORTS";
+const WINDOWS_SANDBOX_PROXY_PORTS_ENV_KEY: &str = "NOVA_WINDOWS_SANDBOX_PROXY_PORTS";
 
 pub(crate) fn offline_proxy_settings_from_env(
     env_map: &HashMap<String, String>,
@@ -1050,7 +1054,7 @@ fn run_setup_exe_payload(
     // Hide the window for the elevated helper.
     sei.nShow = 0; // SW_HIDE
     let ok = unsafe { ShellExecuteExW(&mut sei) };
-    if ok == 0 || sei.hProcess == 0 {
+    if ok == 0 || sei.hProcess.is_null() {
         let last_error = unsafe { GetLastError() };
         let code = if last_error == ERROR_CANCELLED {
             SetupErrorCode::OrchestratorHelperLaunchCanceled
@@ -1680,7 +1684,7 @@ mod tests {
     fn elevated_setup_payload_contains_no_caller_acl_roots() {
         let tmp = TempDir::new().expect("tempdir");
         let command_cwd = tmp.path().join("caller-workspace");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         let permissions = permissions_for(
             &workspace_write_profile(
@@ -1720,7 +1724,7 @@ mod tests {
     #[test]
     fn report_helper_failure_uses_setup_error_report_when_clear_succeeded() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         write_setup_error_report(
             sandbox_home.as_path(),
             &SetupErrorReport {
@@ -1749,7 +1753,7 @@ mod tests {
     #[test]
     fn report_helper_failure_ignores_setup_error_report_when_clear_failed() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         write_setup_error_report(
             sandbox_home.as_path(),
             &SetupErrorReport {
@@ -1779,7 +1783,7 @@ mod tests {
     fn setup_refresh_skips_profiles_without_managed_filesystem_permissions() {
         let tmp = TempDir::new().expect("tempdir");
         let command_cwd = tmp.path().join("workspace");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         let workspace_roots = workspace_roots_for(command_cwd.as_path());
 
@@ -1875,7 +1879,7 @@ mod tests {
     fn setup_refresh_rejects_root_globs_before_expansion() {
         let tmp = TempDir::new().expect("tempdir");
         let command_cwd = tmp.path().join("workspace");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         let root = command_cwd.ancestors().last().expect("filesystem root");
         let mut file_system = FileSystemSandboxPolicy::read_only();
@@ -1973,9 +1977,9 @@ mod tests {
         let resources_dir = package_dir.join(RESOURCES_DIRNAME);
         fs::create_dir_all(&bin_dir).expect("create bin dir");
         fs::create_dir_all(&resources_dir).expect("create resources dir");
-        let exe = bin_dir.join("app.exe");
+        let exe = bin_dir.join("nova.exe");
         let setup_exe = resources_dir.join("nova-windows-sandbox-setup.exe");
-        fs::write(&exe, b"app").expect("write exe");
+        fs::write(&exe, b"nova").expect("write exe");
         fs::write(&setup_exe, b"setup").expect("write setup");
 
         let resolved = find_setup_exe_for_current_exe(&exe).expect("setup exe");
@@ -2045,7 +2049,7 @@ mod tests {
             "http://127.0.0.1:8080".to_string(),
         );
         env.insert(
-            "NOVA_EXEC_SERVER_NETWORK_ALLOW_LOCAL_BINDING".to_string(),
+            "NOVA_NETWORK_ALLOW_LOCAL_BINDING".to_string(),
             "1".to_string(),
         );
 
@@ -2084,7 +2088,7 @@ mod tests {
             "socks5h://127.0.0.1:1081".to_string(),
         );
         env.insert(
-            "NOVA_EXEC_SERVER_NETWORK_ALLOW_LOCAL_BINDING".to_string(),
+            "NOVA_NETWORK_ALLOW_LOCAL_BINDING".to_string(),
             "1".to_string(),
         );
 
@@ -2375,9 +2379,9 @@ mod tests {
     fn expanded_write_roots_still_drop_protected_sandbox_home() {
         let tmp = TempDir::new().expect("tempdir");
         let user_profile = tmp.path().join("user-profile");
-        let sandbox_home = user_profile.join("SandboxHome");
+        let sandbox_home = user_profile.join("NovaHome");
         let documents = user_profile.join("Documents");
-        fs::create_dir_all(&sandbox_home).expect("create sandbox home");
+        fs::create_dir_all(&sandbox_home).expect("create nova home");
         fs::create_dir_all(&documents).expect("create documents");
 
         let mut roots =
@@ -2393,7 +2397,7 @@ mod tests {
     #[test]
     fn gather_read_roots_includes_helper_bin_dir() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let command_cwd = tmp.path().join("workspace");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         let permission_profile = PermissionProfile::read_only();
@@ -2464,7 +2468,7 @@ mod tests {
     #[test]
     fn workspace_write_roots_remain_readable() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let command_cwd = tmp.path().join("workspace");
         let writable_root = tmp.path().join("extra-write-root");
         fs::create_dir_all(&command_cwd).expect("create workspace");
@@ -2496,7 +2500,7 @@ mod tests {
     #[test]
     fn build_payload_roots_preserves_helper_roots_when_read_override_is_provided() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let workspace_root = tmp.path().join("workspace-root");
         let command_cwd = tmp.path().join("workspace");
         let readable_root = tmp.path().join("docs");
@@ -2544,7 +2548,7 @@ mod tests {
     #[test]
     fn build_payload_roots_replaces_full_read_policy_when_read_override_is_provided() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let workspace_root = tmp.path().join("workspace-root");
         let command_cwd = tmp.path().join("workspace");
         let readable_root = tmp.path().join("docs");
@@ -2592,11 +2596,11 @@ mod tests {
     #[test]
     fn effective_write_roots_match_payload_filtering_for_overrides() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let command_cwd = tmp.path().join("workspace");
         let extra_root = tmp.path().join("extra-root");
         let sandbox_root = super::sandbox_dir(&sandbox_home);
-        fs::create_dir_all(&sandbox_home).expect("create sandbox home");
+        fs::create_dir_all(&sandbox_home).expect("create nova home");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         fs::create_dir_all(&extra_root).expect("create extra root");
         fs::create_dir_all(&sandbox_root).expect("create sandbox root");
@@ -2641,7 +2645,7 @@ mod tests {
         let expected_workspace = dunce::canonicalize(&command_cwd).expect("canonical workspace");
         let expected_extra = dunce::canonicalize(&extra_root).expect("canonical extra root");
         let forbidden_sandbox_home =
-            dunce::canonicalize(&sandbox_home).expect("canonical sandbox home");
+            dunce::canonicalize(&sandbox_home).expect("canonical nova home");
         let forbidden_sandbox = dunce::canonicalize(&sandbox_root).expect("canonical sandbox root");
         assert_eq!(effective_write_roots, payload_write_roots);
         assert!(effective_write_roots.contains(&expected_workspace));
@@ -2653,10 +2657,10 @@ mod tests {
     #[test]
     fn effective_write_roots_use_runtime_workspace_roots_for_workspace_root() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let workspace_root = tmp.path().join("workspace");
         let command_cwd = workspace_root.join("subdir");
-        fs::create_dir_all(&sandbox_home).expect("create sandbox home");
+        fs::create_dir_all(&sandbox_home).expect("create nova home");
         fs::create_dir_all(&command_cwd).expect("create command cwd");
 
         let permission_profile = workspace_write_profile(
@@ -2684,7 +2688,7 @@ mod tests {
     #[test]
     fn payload_deny_write_paths_merge_explicit_and_protected_children() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let command_cwd = tmp.path().join("workspace");
         let extra_write_root = tmp.path().join("extra-write-root");
         let command_git = command_cwd.join(".git");
@@ -2728,7 +2732,7 @@ mod tests {
     #[test]
     fn full_read_roots_preserve_legacy_platform_defaults() {
         let tmp = TempDir::new().expect("tempdir");
-        let sandbox_home = tmp.path().join("sandbox-home");
+        let sandbox_home = tmp.path().join("nova-home");
         let command_cwd = tmp.path().join("workspace");
         fs::create_dir_all(&command_cwd).expect("create workspace");
         let permission_profile = PermissionProfile::read_only();

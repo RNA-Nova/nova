@@ -17,7 +17,9 @@ use anyhow::ensure;
 use pretty_assertions::assert_eq;
 use rand::RngCore;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::ERROR_DELETE_PENDING;
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::NetworkManagement::NetManagement as network;
@@ -54,7 +56,7 @@ impl ProfileFixture {
             let sid = string_from_sid_bytes(&self.user.sid).map_err(anyhow::Error::msg)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let mut key = 0;
+                let mut key = std::ptr::null_mut();
                 let status = unsafe {
                     registry::RegOpenKeyExW(
                         registry::HKEY_USERS,
@@ -97,7 +99,7 @@ fn profile_cleanup_preserves_account_until_profile_can_be_deleted() -> Result<()
     let name: &'static str =
         Box::leak(format!("NovaPrf{:08x}", rand::rngs::OsRng.next_u32()).into_boxed_str());
     let username = to_wide(name);
-    let password = to_wide(format!("Nva!a0{:016x}", rand::rngs::OsRng.next_u64()));
+    let password = to_wide(format!("Cdx!a0{:016x}", rand::rngs::OsRng.next_u64()));
     let user_info = network::USER_INFO_1 {
         usri1_name: username.as_ptr().cast_mut(),
         usri1_password: password.as_ptr().cast_mut(),
@@ -198,8 +200,28 @@ fn profile_cleanup_preserves_account_until_profile_can_be_deleted() -> Result<()
     fixture.stop()?;
     fixture.user.remove()?;
     assert_eq!(local_user_flags(name)?, None);
-    assert!(!path.exists());
-    let mut key = 0;
+    // DeleteProfileW can succeed before the filesystem releases the last
+    // delete-pending directory handle. Observe completion without deleting it ourselves.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match path.try_exists() {
+            Ok(false) => break,
+            Ok(true) => ensure!(
+                Instant::now() < deadline,
+                "deleted profile directory still exists: {}",
+                path.display()
+            ),
+            Err(error)
+                if Instant::now() < deadline
+                    && matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING)
+                    ) => {}
+            Err(error) => return Err(error).context("check whether the deleted profile is gone"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut key = std::ptr::null_mut();
     let status = unsafe {
         registry::RegOpenKeyExW(
             registry::HKEY_LOCAL_MACHINE,

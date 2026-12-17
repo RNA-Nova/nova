@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true, features = ["log"] }
 url = { workspace = true }
 which = { workspace = true }
+nova-exec-server-uds = { path = "../exec-server-uds" }
 
 [target.'cfg(windows)'.dependencies]
 nova-exec-server-otel = { path = "../exec-server-otel" }

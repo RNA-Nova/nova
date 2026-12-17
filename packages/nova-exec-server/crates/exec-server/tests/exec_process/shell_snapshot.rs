@@ -166,7 +166,7 @@ async fn shell_snapshot_concurrent_replays_keep_independent_readers(
         ),
     )?;
     let protected_file = tempfile::NamedTempFile::new_in(
-        nova_exec_server_sandboxing::prepare_shared_daemon_socket_directory()?,
+        nova_exec_server_uds::prepare_shared_daemon_socket_directory()?,
     )?;
     std::fs::write(protected_file.path(), "protected")?;
     let command = if sandbox_mode == SnapshotSandbox::WorkspaceWrite {

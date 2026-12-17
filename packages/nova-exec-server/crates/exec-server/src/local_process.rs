@@ -19,6 +19,7 @@ use nova_exec_server_protocol_core::exec_output::StreamOutput;
 use nova_exec_server_protocol_core::shell_environment;
 use nova_exec_server_protocol_core::shell_environment::NOVA_EXEC_SERVER_THREAD_ID_ENV_VAR;
 use nova_exec_server_sandboxing::SandboxType;
+use nova_exec_server_sandboxing::SpawnOptions;
 use nova_exec_server_sandboxing::is_likely_sandbox_denied;
 use nova_exec_server_utils_pty::ExecCommandSession;
 use nova_exec_server_utils_pty::ProcessSignal as PtyProcessSignal;
@@ -63,6 +64,7 @@ use crate::protocol::NetworkPolicyDecisionNotification;
 use crate::protocol::ProcessOutputChunk;
 use crate::protocol::ProcessSandboxType;
 use crate::protocol::ProcessSignal;
+use crate::protocol::ProcessStartErrorData;
 use crate::protocol::ReadParams;
 use crate::protocol::ReadResponse;
 use crate::protocol::SignalParams;
@@ -102,7 +104,7 @@ struct RetainedOutputChunk {
 }
 
 struct RunningProcess {
-    session: ExecCommandSession,
+    session: Arc<ExecCommandSession>,
     tty: bool,
     pipe_stdin: bool,
     accepted_stdin_write_ids: Arc<Mutex<AcceptedStdinWriteIds>>,
@@ -165,6 +167,10 @@ struct Inner {
     notifications: std::sync::RwLock<Option<RpcNotificationSender>>,
     requests: Arc<std::sync::RwLock<Option<RpcServerRequestSender>>>,
     processes: Mutex<HashMap<ProcessId, ProcessEntry>>,
+    // 对位 codex 0.172：RPC 会话路径下 closed 进程输出的保留窗覆盖值
+    // （session_registry 传 RECOVERY_RETENTION=80s）；None 走默认
+    // EXITED_PROCESS_RETENTION（30s，本地/测试路径）。
+    rpc_output_retention: Option<Duration>,
     #[cfg(unix)]
     shell_snapshots: crate::shell_snapshot::ShellSnapshotCache,
     telemetry: ExecServerTelemetry,
@@ -202,6 +208,7 @@ impl LocalProcess {
             RpcNotificationSender::new(outgoing_tx),
             ExecServerTelemetry::default(),
             runtime_paths,
+            /*rpc_output_retention*/ None,
         )
     }
 
@@ -209,14 +216,21 @@ impl LocalProcess {
         notifications: RpcNotificationSender,
         telemetry: ExecServerTelemetry,
         runtime_paths: ExecServerRuntimePaths,
+        output_retention: Duration,
     ) -> Self {
-        Self::with_runtime_paths(notifications, telemetry, Some(runtime_paths))
+        Self::with_runtime_paths(
+            notifications,
+            telemetry,
+            Some(runtime_paths),
+            Some(output_retention),
+        )
     }
 
     fn with_runtime_paths(
         notifications: RpcNotificationSender,
         telemetry: ExecServerTelemetry,
         runtime_paths: Option<ExecServerRuntimePaths>,
+        rpc_output_retention: Option<Duration>,
     ) -> Self {
         let requests = notifications.request_sender();
         Self {
@@ -224,6 +238,7 @@ impl LocalProcess {
                 notifications: std::sync::RwLock::new(Some(notifications)),
                 requests: Arc::new(std::sync::RwLock::new(Some(requests))),
                 processes: Mutex::new(HashMap::new()),
+                rpc_output_retention,
                 #[cfg(unix)]
                 shell_snapshots: crate::shell_snapshot::ShellSnapshotCache::default(),
                 telemetry,
@@ -370,7 +385,7 @@ impl LocalProcess {
                 "shell snapshots are unsupported on this platform".to_string(),
             ));
         }
-        let prepared = prepare_exec_request_with_telemetry(
+        let (prepared, network_proxy_handle) = prepare_exec_request_with_telemetry(
             &params,
             child_env(&params),
             self.runtime_paths.as_ref(),
@@ -389,10 +404,8 @@ impl LocalProcess {
             .shell_snapshots
             .prepare(&params, &mut prepared, &self.inner.telemetry)
             .await?;
-        if prepared.command.is_empty() {
-            return Err(invalid_params("argv must not be empty".to_string()));
-        }
-        let sandbox_type = match prepared.sandbox {
+        let sandbox = prepared.backend();
+        let sandbox_type = match sandbox {
             SandboxType::None => Some(ProcessSandboxType::None),
             SandboxType::MacosSeatbelt => Some(ProcessSandboxType::MacosSeatbelt),
             SandboxType::LinuxSeccomp => Some(ProcessSandboxType::LinuxSeccomp),
@@ -423,14 +436,8 @@ impl LocalProcess {
             .collect::<Vec<_>>();
         #[cfg(not(unix))]
         let inherited_fds = Vec::new();
-        let spawned_result =
-            nova_exec_server_sandboxing::spawn_process(nova_exec_server_sandboxing::SpawnRequest {
-                command: &prepared.command,
-                cwd: prepared.cwd.as_path(),
-                env: &prepared.env,
-                arg0: &prepared.arg0,
-                sandbox: prepared.sandbox,
-                windows_sandbox: prepared.windows_sandbox_spawn_request(),
+        let spawned_result = prepared
+            .spawn(SpawnOptions {
                 tty: params.tty,
                 stdin_open: params.tty || params.pipe_stdin,
                 inherited_fds: nova_exec_server_utils_pty::ChildFds::Attached(&inherited_fds),
@@ -441,7 +448,7 @@ impl LocalProcess {
         let spawned = match spawned_result {
             Ok(spawned) => spawned,
             Err(err) => {
-                telemetry.log(ProcessTelemetryEvent::SpawnFailed, prepared.sandbox);
+                telemetry.log(ProcessTelemetryEvent::SpawnFailed, sandbox);
                 let mut process_map = self.inner.processes.lock().await;
                 if matches!(
                     process_map.get(&process_id),
@@ -449,7 +456,19 @@ impl LocalProcess {
                 ) {
                     process_map.remove(&process_id);
                 }
-                return Err(internal_error(err.to_string()));
+                // 对位 codex 0.172：spawn 失败沿 error chain 找 io::Error 分类，
+                // 以结构化 ProcessStartErrorData 随 JSON-RPC data 返回。
+                let io_error = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+                let kind = match io_error.map(std::io::Error::kind) {
+                    Some(std::io::ErrorKind::NotFound) => ProcessStartErrorData::SpawnNotFound,
+                    Some(std::io::ErrorKind::PermissionDenied) => {
+                        ProcessStartErrorData::SpawnPermissionDenied
+                    }
+                    _ => ProcessStartErrorData::SpawnFailed,
+                };
+                return Err(kind.attach_to(internal_error(err.to_string())));
             }
         };
         let metrics = self.inner.telemetry.process_started(&process_id);
@@ -476,7 +495,7 @@ impl LocalProcess {
             process_map.insert(
                 process_id.clone(),
                 ProcessEntry::Running(Box::new(RunningProcess {
-                    session: spawned.session,
+                    session: Arc::new(spawned.session),
                     tty: params.tty,
                     pipe_stdin: params.pipe_stdin,
                     accepted_stdin_write_ids: Arc::new(
@@ -493,14 +512,14 @@ impl LocalProcess {
                     closed: false,
                     metrics: Some(metrics),
                     termination_requested: false,
-                    sandbox: prepared.sandbox,
+                    sandbox: sandbox,
                     sandbox_denied: false,
-                    network_proxy_handle: prepared.network_proxy_handle,
+                    network_proxy_handle,
                     network_policy_shutdown,
                 })),
             );
         }
-        telemetry.log(ProcessTelemetryEvent::Start, prepared.sandbox);
+        telemetry.log(ProcessTelemetryEvent::Start, sandbox);
         tokio::spawn(stream_output(
             process_id.clone(),
             if params.tty {
@@ -550,6 +569,17 @@ impl LocalProcess {
         params: ExecParams,
         telemetry: ProcessTelemetry,
     ) -> Result<ExecResponse, JSONRPCErrorError> {
+        // 透明 TCP 只能使用本 executor 启动的代理，不能借用 controller 的监听器。
+        if params.requests_transparent_tcp()
+            && !params
+                .network_proxy
+                .as_ref()
+                .is_some_and(|launch| launch.proxy.transparent_tcp)
+        {
+            return Err(invalid_params(
+                "transparent TCP requires an executor-local managed proxy".into(),
+            ));
+        }
         self.start_process(params, telemetry)
             .await
             .map(|(response, _, _)| response)
@@ -782,7 +812,7 @@ pub(crate) fn apply_exec_metadata(
             Some(thread_id) => {
                 env.insert(
                     NOVA_EXEC_SERVER_THREAD_ID_ENV_VAR.to_string(),
-                    thread_id.clone(),
+                    thread_id.to_string(),
                 );
             }
             None => {
@@ -1050,11 +1080,10 @@ fn watch_exit(
     }
     async move {
         let exit_code = exit_rx.await.unwrap_or(-1);
-        let sandboxed = {
+        let wait_for_output = {
             let mut processes = inner.processes.lock().await;
             match processes.get_mut(&process_id) {
                 Some(ProcessEntry::Running(process)) => {
-                    let sandboxed = process.sandbox != SandboxType::None;
                     if let Some(metrics) = process.metrics.take() {
                         metrics.finish(if process.termination_requested {
                             "terminated"
@@ -1064,13 +1093,15 @@ fn watch_exit(
                             "error"
                         });
                     }
-                    sandboxed
+                    // 在锁内注册通知，避免最后一个流在计数检查与注册之间关闭。
+                    (process.sandbox != SandboxType::None && process.open_streams > 0)
+                        .then(|| output_notify.notified())
                 }
-                Some(ProcessEntry::Starting(_)) | None => false,
+                Some(ProcessEntry::Starting(_)) | None => None,
             }
         };
-        if sandboxed {
-            let _ = tokio::time::timeout(Duration::from_millis(20), output_notify.notified()).await;
+        if let Some(wait_for_output) = wait_for_output {
+            let _ = tokio::time::timeout(Duration::from_millis(20), wait_for_output).await;
         }
         let notification = {
             let mut processes = inner.processes.lock().await;
@@ -1155,6 +1186,9 @@ async fn finish_output_stream(process_id: ProcessId, inner: Arc<Inner>) {
 
         if process.open_streams > 0 {
             process.open_streams -= 1;
+            if process.open_streams == 0 && process.sandbox != SandboxType::None {
+                process.output_notify.notify_waiters();
+            }
         }
     }
 
@@ -1198,17 +1232,33 @@ async fn maybe_emit_closed(process_id: ProcessId, inner: Arc<Inner>) {
 
     output_notify.notify_waiters();
     let cleanup_process_id = process_id.clone();
-    let cleanup_inner = Arc::clone(&inner);
+    // 对位 codex 0.172：弱引用清理（Inner 回收即终止）+ RPC 保留窗覆盖 +
+    // output_notify 代际校验（防旧连接误删新会话的输出）+ 过期遥测。
+    let cleanup_inner = Arc::downgrade(&inner);
+    let retention = inner
+        .rpc_output_retention
+        .unwrap_or(EXITED_PROCESS_RETENTION);
     tokio::spawn(async move {
-        tokio::time::sleep(EXITED_PROCESS_RETENTION).await;
-        let mut processes = cleanup_inner.processes.lock().await;
-        match processes.entry(cleanup_process_id) {
-            Entry::Occupied(entry) => {
-                if matches!(entry.get(), ProcessEntry::Running(process) if process.closed) {
-                    entry.remove();
-                }
+        tokio::time::sleep(retention).await;
+        let Some(cleanup_inner) = cleanup_inner.upgrade() else {
+            return;
+        };
+        {
+            let mut processes = cleanup_inner.processes.lock().await;
+            let Entry::Occupied(entry) = processes.entry(cleanup_process_id) else {
+                return;
+            };
+            if !matches!(entry.get(), ProcessEntry::Running(process)
+                if process.closed && Arc::ptr_eq(&process.output_notify, &output_notify))
+            {
+                return;
             }
-            Entry::Vacant(_) => {}
+            entry.remove();
+        }
+        if cleanup_inner.rpc_output_retention.is_some()
+            && notification_sender(&cleanup_inner).is_none()
+        {
+            crate::telemetry::record_recovery_retention_expired("closed_output_timer", retention);
         }
     });
 
@@ -1298,6 +1348,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_start_validate_launch_inputs() {
+        #[cfg(unix)]
+        let uri = "file://server/share/checkout";
+        #[cfg(windows)]
+        let uri = "file:///usr/local/checkout";
+        let cwd = PathUri::parse(uri).expect("non-native cwd URI");
+        let source = cwd
+            .to_abs_path()
+            .expect_err("cwd should not be native to this host");
+        let expected = invalid_params(format!(
+            "cwd URI `{cwd}` is not valid on this exec-server host: {source}"
+        ));
+        let native = test_exec_params(HashMap::new());
+        let params = ExecParams {
+            cwd,
+            ..native.clone()
+        };
+
+        let backend = LocalProcess::default();
+        let result = backend
+            .start_process(params.clone(), ProcessTelemetry::default())
+            .await;
+        let Err(error) = result else {
+            panic!("non-native cwd should be rejected");
+        };
+        assert_eq!(error, expected);
+
+        let mut params = native;
+        params.argv.clear();
+        let error = backend
+            .start_process(params, ProcessTelemetry::default())
+            .await
+            .err()
+            .expect("empty native command");
+        assert_eq!(error, invalid_params("argv must not be empty".into()));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn executor_proxy_sends_final_network_policy_notification() {
@@ -1306,6 +1394,7 @@ mod tests {
             RpcNotificationSender::new(outgoing_tx),
             ExecServerTelemetry::default(),
             /*runtime_paths*/ None,
+            /*rpc_output_retention*/ None,
         );
         let proxy_config = RemoteNetworkProxyConfig::from_effective_config(&NetworkProxyConfig {
             enabled: true,
@@ -1415,6 +1504,7 @@ mod tests {
                 RpcNotificationSender::new(outgoing_tx),
                 telemetry,
                 /*runtime_paths*/ None,
+                /*rpc_output_retention*/ None,
             ),
             metrics,
             exporter,
@@ -1551,7 +1641,7 @@ mod tests {
     #[test]
     fn child_env_applies_policy_then_overlay() {
         // 对位 codex 9b738582b1：metadata 的两个 ID 覆盖 policy/overlay 同名值
-        // （nova 的 thread_id 为透明字符串，对位上游 ThreadId 新型别）
+        // thread_id 与上游 ThreadId 一样只接受 UUID，进入环境时规范化为字符串
         let thread_id = "019d25f0-6728-7ce2-908f-c3c187323e5b";
         let mut params = test_exec_params(HashMap::from([
             ("OVERLAY".to_string(), "overlay".to_string()),
@@ -1579,7 +1669,7 @@ mod tests {
             include_only: Vec::new(),
         });
         params.metadata = Some(crate::protocol::ExecMetadata {
-            thread_id: Some(thread_id.to_string()),
+            thread_id: Some(thread_id.parse().expect("valid thread UUID")),
             tool_call_id: Some("current-call".into()),
         });
 
@@ -1622,7 +1712,7 @@ mod tests {
                 ("OTHER".into(), "unchanged".into()),
             ]));
             params.metadata = Some(crate::protocol::ExecMetadata {
-                thread_id: thread_id.map(str::to_string),
+                thread_id: thread_id.map(|value| value.parse().expect("valid thread UUID")),
                 tool_call_id: call_id.map(str::to_string),
             });
 
@@ -1951,6 +2041,7 @@ mod tests {
             .expect("build remote network proxy config");
         let state = NetworkProxyState::from_remote_launch_config(
             RemoteNetworkProxyLaunchConfig::new(proxy_config),
+            nova_exec_server_network_proxy::Platform::native(),
         )
         .expect("build network proxy state");
         let proxy = NetworkProxy::builder()
@@ -2118,7 +2209,7 @@ mod tests {
         let previous = processes.insert(
             process_id.clone(),
             ProcessEntry::Running(Box::new(RunningProcess {
-                session: dummy_session(),
+                session: Arc::new(dummy_session()),
                 tty: false,
                 pipe_stdin: false,
                 accepted_stdin_write_ids: Arc::new(Mutex::new(AcceptedStdinWriteIds::default())),

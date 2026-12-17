@@ -18,6 +18,7 @@ use crate::policy::compile_denylist;
 use crate::policy::is_global_wildcard_domain_pattern;
 use crate::runtime::ConfigState;
 use serde::Deserialize;
+use serde::Serialize;
 use std::collections::HashSet;
 
 pub use crate::runtime::BlockedRequestArgs;
@@ -25,7 +26,7 @@ pub use crate::runtime::NetworkProxyState;
 #[cfg(test)]
 pub(crate) use crate::runtime::network_proxy_state_for_policy;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NetworkProxyConstraints {
     pub enabled: Option<bool>,
     pub mode: Option<NetworkMode>,
@@ -54,9 +55,11 @@ pub struct PartialNetworkProxyConfig {
     pub allow_local_binding: Option<bool>,
 }
 
+/// 按目标 executor OS 编译策略；socket 路径校验不读取本机文件系统。
 pub fn build_config_state(
     config: NetworkProxyConfig,
     constraints: NetworkProxyConstraints,
+    executor_os: crate::Platform,
 ) -> anyhow::Result<ConfigState> {
     // 裁点 fail fast：MITM / 凭证经纪 / MITM hooks 第一期未移植（见模块文档）。
     // 远程边界由 `RemoteNetworkProxyConfig::from_effective_config` 先行拒绝；这里兜底，
@@ -68,17 +71,24 @@ pub fn build_config_state(
             && config.mitm_hooks.is_empty(),
         "network proxy does not support MITM, credential injection, or MITM hooks yet"
     );
-    crate::config::validate_unix_socket_allowlist_paths(&config)?;
+    anyhow::ensure!(
+        !config.transparent_tcp || (config.enabled && config.enable_socks5),
+        "transparent_tcp requires an enabled managed SOCKS5 proxy"
+    );
+    crate::config::validate_unix_socket_allowlist_paths(&config, executor_os)?;
     let allowed_domains = config.allowed_domains().unwrap_or_default();
     let denied_domains = config.denied_domains().unwrap_or_default();
     validate_non_global_wildcard_domain_patterns("network.denied_domains", &denied_domains)
         .map_err(NetworkProxyConstraintError::into_anyhow)?;
     let deny_set = compile_denylist(&denied_domains)?;
     let allow_set = compile_allowlist(&allowed_domains)?;
+    let review_set = compile_allowlist(&config.review_domains)?;
     Ok(ConfigState {
+        executor_os,
         config,
         allow_set,
         deny_set,
+        review_set,
         constraints,
         blocked: std::collections::VecDeque::new(),
         blocked_total: 0,

@@ -1,18 +1,11 @@
-//! 环境注册表解析（对位 codex `environment_toml.rs`）。
-//!
-//! 词表差异（nova 定案，单文件层栈）：注册表条目不住独立的
-//! `environments.toml`，而住 `<exec-server home>/config.toml` 顶层的
-//! `default_environment` / `include_local` / `[[environments]]` 三键——与
-//! py SDK `config.py` 的 `ExecutorConfig` 同形。条目字段与校验逻辑逐一对位
-//! codex；顶层未知键放行（同文件还住 sandbox/otel 等其他段的词表），条目级
-//! 未知键拒绝（codex `deny_unknown_fields` 语义保留）。
-
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::RemoteEnvironmentOptions;
+use nova_exec_server_utils_redacted_string::RedactedString;
 use serde::Deserialize;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -26,14 +19,16 @@ use crate::client_api::ExecServerTransportParams;
 use crate::client_api::StdioExecServerCommand;
 use crate::environment::LOCAL_ENVIRONMENT_ID;
 use crate::environment_provider::EnvironmentDefault;
+use crate::environment_provider::EnvironmentProviderEntry;
 use crate::environment_provider::EnvironmentProviderSnapshot;
 
-const CONFIG_TOML_FILE: &str = "config.toml";
+const ENVIRONMENTS_TOML_FILE: &str = "environments.toml";
 const MAX_ENVIRONMENT_ID_LEN: usize = 64;
 
 #[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
 struct EnvironmentsToml {
-    default_environment: Option<String>,
+    default: Option<String>,
     include_local: Option<bool>,
 
     #[serde(default)]
@@ -44,7 +39,12 @@ struct EnvironmentsToml {
 #[serde(deny_unknown_fields)]
 struct EnvironmentToml {
     id: String,
+    // Requirements for this [[environments]] entry. environment/add sets the same
+    // per-environment value dynamically instead of loading it from this file.
+    #[serde(default)]
+    skills: (),
     url: Option<String>,
+    auth_bearer_token: Option<RedactedString>,
     program: Option<String>,
     args: Option<Vec<String>>,
     env: Option<HashMap<String, String>>,
@@ -59,7 +59,7 @@ struct EnvironmentToml {
 struct TomlEnvironmentProvider {
     default: EnvironmentDefault,
     include_local: bool,
-    environments: Vec<(String, ExecServerTransportParams)>,
+    environments: Vec<EnvironmentProviderEntry>,
 }
 
 impl TomlEnvironmentProvider {
@@ -73,7 +73,7 @@ impl TomlEnvironmentProvider {
         config_dir: Option<&Path>,
     ) -> Result<Self, ExecServerError> {
         let EnvironmentsToml {
-            default_environment,
+            default,
             include_local,
             environments,
         } = config;
@@ -84,16 +84,16 @@ impl TomlEnvironmentProvider {
         }
         let mut parsed_environments = Vec::with_capacity(environments.len());
         for item in environments {
-            let (id, transport) = parse_environment_toml(item, config_dir)?;
-            if !ids.insert(id.clone()) {
+            let entry = parse_environment_toml(item, config_dir)?;
+            if !ids.insert(entry.id.clone()) {
                 return Err(ExecServerError::Protocol(format!(
-                    "environment id `{id}` is duplicated"
+                    "environment id `{}` is duplicated",
+                    entry.id
                 )));
             }
-            parsed_environments.push((id, transport));
+            parsed_environments.push(entry);
         }
-        let default =
-            normalize_default_environment_id(default_environment.as_deref(), include_local, &ids)?;
+        let default = normalize_default_environment_id(default.as_deref(), include_local, &ids)?;
         Ok(Self {
             default,
             include_local,
@@ -119,10 +119,12 @@ impl EnvironmentProvider for TomlEnvironmentProvider {
 fn parse_environment_toml(
     item: EnvironmentToml,
     config_dir: Option<&Path>,
-) -> Result<(String, ExecServerTransportParams), ExecServerError> {
+) -> Result<EnvironmentProviderEntry, ExecServerError> {
     let EnvironmentToml {
         id,
+        skills,
         url,
+        auth_bearer_token,
         program,
         args,
         env,
@@ -134,6 +136,11 @@ fn parse_environment_toml(
     if program.is_none() && (args.is_some() || env.is_some() || cwd.is_some()) {
         return Err(ExecServerError::Protocol(format!(
             "environment `{id}` args, env, and cwd require program"
+        )));
+    }
+    if url.is_none() && auth_bearer_token.is_some() {
+        return Err(ExecServerError::Protocol(format!(
+            "environment `{id}` auth_bearer_token requires url"
         )));
     }
     if url.is_none() && connect_timeout_sec.is_some() {
@@ -149,11 +156,28 @@ fn parse_environment_toml(
     let transport_params = match (url, program) {
         (Some(url), None) => {
             let url = validate_websocket_url(url)?;
-            ExecServerTransportParams::WebSocketUrl {
-                websocket_url: url,
-                connect_timeout,
-                initialize_timeout,
+            let options = RemoteEnvironmentOptions {
+                exec_server_url: url,
+                connect_timeout: Some(connect_timeout),
+                http_headers: auth_bearer_token
+                    .into_iter()
+                    .map(|token| {
+                        (
+                            "Authorization".to_string(),
+                            format!("Bearer {}", token.into_inner()),
+                        )
+                    })
+                    .collect(),
+            };
+            let mut transport = options.into_transport_params()?;
+            if let ExecServerTransportParams::WebSocketUrl {
+                initialize_timeout: timeout,
+                ..
+            } = &mut transport
+            {
+                *timeout = initialize_timeout;
             }
+            transport
         }
         (None, Some(program)) => {
             let program = program.trim().to_string();
@@ -180,7 +204,11 @@ fn parse_environment_toml(
         }
     };
 
-    Ok((id, transport_params))
+    Ok(EnvironmentProviderEntry {
+        id,
+        transport: transport_params,
+        skills,
+    })
 }
 
 fn normalize_stdio_cwd(
@@ -205,7 +233,7 @@ fn normalize_stdio_cwd(
 pub(crate) fn environment_provider_from_config_home(
     config_home: &Path,
 ) -> Result<Box<dyn EnvironmentProvider>, ExecServerError> {
-    let path = config_home.join(CONFIG_TOML_FILE);
+    let path = config_home.join(ENVIRONMENTS_TOML_FILE);
     let Some(environments) = load_environments_toml(&path)? else {
         return Ok(Box::new(DefaultEnvironmentProvider::from_env()));
     };
@@ -313,8 +341,6 @@ fn load_environments_toml(path: &Path) -> Result<Option<EnvironmentsToml>, ExecS
 
     toml::from_str(&contents)
         .map_err(|mut err| {
-            // 对位 codex 39f4277087：擦除错误携带的输入原文，避免把配置内容
-            // （可能含带凭据的 URL）泄进错误消息。
             err.set_input(/*input*/ None);
             ExecServerError::Protocol(format!(
                 "failed to parse environment config `{}`: {err}",
@@ -342,15 +368,59 @@ mod option_duration_secs {
 
 #[cfg(test)]
 mod tests {
+    use crate::EnvironmentManager;
+    use nova_exec_server_http_client::HttpClientFactory;
+    use nova_exec_server_http_client::OutboundProxyPolicy;
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
     use super::*;
 
+    #[test]
+    fn auth_bearer_token_requires_websocket_and_preserves_timeouts() {
+        let config: EnvironmentsToml = toml::from_str(
+            r#"
+            [[environments]]
+            id = "remote"
+            url = "wss://executor.example"
+            auth_bearer_token = "private-token"
+            initialize_timeout_sec = 17
+        "#,
+        )
+        .unwrap();
+        assert!(!format!("{config:?}").contains("private-token"));
+        let provider = TomlEnvironmentProvider::new(config).unwrap();
+        let ExecServerTransportParams::WebSocketUrl {
+            http_headers,
+            initialize_timeout,
+            ..
+        } = &provider.environments[0].transport
+        else {
+            panic!("expected websocket")
+        };
+        assert_eq!(
+            http_headers[http::header::AUTHORIZATION],
+            "Bearer private-token"
+        );
+        assert!(http_headers[http::header::AUTHORIZATION].is_sensitive());
+        assert_eq!(*initialize_timeout, Duration::from_secs(/*secs*/ 17));
+        let error = TomlEnvironmentProvider::new(EnvironmentsToml {
+            environments: vec![EnvironmentToml {
+                id: "stdio".to_string(),
+                program: Some("executor".to_string()),
+                auth_bearer_token: Some("private-token".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("auth_bearer_token requires url"));
+    }
+
     #[tokio::test]
     async fn toml_provider_includes_local_and_adds_configured_environments() {
         let provider = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: Some("ssh-dev".to_string()),
+            default: Some("ssh-dev".to_string()),
             include_local: None,
             environments: vec![
                 EnvironmentToml {
@@ -363,10 +433,10 @@ mod tests {
                     program: Some(" ssh ".to_string()),
                     args: Some(vec![
                         "dev".to_string(),
-                        "nova-exec-server --listen stdio".to_string(),
+                        "codex exec-server --listen stdio".to_string(),
                     ]),
                     env: Some(HashMap::from([(
-                        "NOVA_LOG".to_string(),
+                        "NOVA_EXEC_SERVER_LOG".to_string(),
                         "debug".to_string(),
                     )])),
                     ..Default::default()
@@ -381,12 +451,12 @@ mod tests {
             default,
             include_local,
         } = snapshot;
-        let environment_ids: Vec<_> = environments
-            .iter()
-            .map(|(id, _environment)| id.as_str())
-            .collect();
+        let environment_ids: Vec<_> = environments.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(environment_ids, vec!["devbox", "ssh-dev"]);
-        let environments: HashMap<_, _> = environments.into_iter().collect();
+        let environments: HashMap<_, _> = environments
+            .into_iter()
+            .map(|entry| (entry.id, entry.transport))
+            .collect();
 
         assert!(include_local);
         assert!(!environments.contains_key(LOCAL_ENVIRONMENT_ID));
@@ -419,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn toml_provider_default_none_disables_default() {
         let provider = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: Some("none".to_string()),
+            default: Some("none".to_string()),
             include_local: None,
             environments: Vec::new(),
         })
@@ -433,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn toml_provider_can_disable_local_environment() {
         let provider = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: Some("ssh-dev".to_string()),
+            default: Some("ssh-dev".to_string()),
             include_local: Some(false),
             environments: vec![EnvironmentToml {
                 id: "ssh-dev".to_string(),
@@ -467,7 +537,7 @@ mod tests {
     #[test]
     fn toml_provider_rejects_local_default_when_local_is_disabled() {
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: Some(LOCAL_ENVIRONMENT_ID.to_string()),
+            default: Some(LOCAL_ENVIRONMENT_ID.to_string()),
             include_local: Some(false),
             environments: Vec::new(),
         })
@@ -518,7 +588,7 @@ mod tests {
                 EnvironmentToml {
                     id: "devbox".to_string(),
                     url: Some("ws://127.0.0.1:8765".to_string()),
-                    program: Some("nova".to_string()),
+                    program: Some("codex".to_string()),
                     ..Default::default()
                 },
                 "environment `devbox` must set exactly one of url or program",
@@ -552,7 +622,7 @@ mod tests {
 
         for (item, expected) in cases {
             let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-                default_environment: None,
+                default: None,
                 include_local: None,
                 environments: vec![item],
             })
@@ -570,7 +640,7 @@ mod tests {
         let config_dir = tempdir().expect("tempdir");
         let provider = TomlEnvironmentProvider::new_with_config_dir(
             EnvironmentsToml {
-                default_environment: None,
+                default: None,
                 include_local: None,
                 environments: vec![EnvironmentToml {
                     id: "ssh-dev".to_string(),
@@ -586,7 +656,7 @@ mod tests {
         let ExecServerTransportParams::StdioCommand {
             command,
             initialize_timeout,
-        } = &provider.environments[0].1
+        } = &provider.environments[0].transport
         else {
             panic!("expected stdio transport");
         };
@@ -608,7 +678,7 @@ mod tests {
     #[test]
     fn toml_provider_parses_configured_transport_timeouts() {
         let provider = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: None,
+            default: None,
             include_local: None,
             environments: vec![
                 EnvironmentToml {
@@ -632,7 +702,8 @@ mod tests {
             websocket_url,
             connect_timeout,
             initialize_timeout,
-        } = &provider.environments[0].1
+            ..
+        } = &provider.environments[0].transport
         else {
             panic!("expected websocket transport");
         };
@@ -643,7 +714,7 @@ mod tests {
         let ExecServerTransportParams::StdioCommand {
             command,
             initialize_timeout,
-        } = &provider.environments[1].1
+        } = &provider.environments[1].transport
         else {
             panic!("expected stdio transport");
         };
@@ -662,7 +733,7 @@ mod tests {
     #[test]
     fn toml_provider_rejects_relative_stdio_cwd_without_config_dir() {
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: None,
+            default: None,
             include_local: None,
             environments: vec![EnvironmentToml {
                 id: "ssh-dev".to_string(),
@@ -682,7 +753,7 @@ mod tests {
     #[test]
     fn toml_provider_rejects_duplicate_ids() {
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: None,
+            default: None,
             include_local: None,
             environments: vec![
                 EnvironmentToml {
@@ -692,7 +763,7 @@ mod tests {
                 },
                 EnvironmentToml {
                     id: "devbox".to_string(),
-                    program: Some("nova".to_string()),
+                    program: Some("codex".to_string()),
                     ..Default::default()
                 },
             ],
@@ -709,7 +780,7 @@ mod tests {
     fn toml_provider_rejects_overlong_id() {
         let id = "a".repeat(MAX_ENVIRONMENT_ID_LEN + 1);
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: None,
+            default: None,
             include_local: None,
             environments: vec![EnvironmentToml {
                 id: id.clone(),
@@ -730,7 +801,7 @@ mod tests {
     #[test]
     fn toml_provider_rejects_unknown_default() {
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: Some("missing".to_string()),
+            default: Some("missing".to_string()),
             include_local: None,
             environments: Vec::new(),
         })
@@ -745,11 +816,11 @@ mod tests {
     #[test]
     fn load_environments_toml_reads_root_environment_list() {
         let config_home = tempdir().expect("tempdir");
-        let path = config_home.path().join(CONFIG_TOML_FILE);
+        let path = config_home.path().join(ENVIRONMENTS_TOML_FILE);
         std::fs::write(
             &path,
             r#"
-default_environment = "ssh-dev"
+default = "ssh-dev"
 include_local = false
 
 [[environments]]
@@ -761,19 +832,19 @@ initialize_timeout_sec = 34.0
 [[environments]]
 id = "ssh-dev"
 program = "ssh"
-args = ["dev", "nova-exec-server --listen stdio"]
+args = ["dev", "codex exec-server --listen stdio"]
 cwd = "/tmp"
 [environments.env]
-NOVA_LOG = "debug"
+NOVA_EXEC_SERVER_LOG = "debug"
 "#,
         )
-        .expect("write config.toml");
+        .expect("write environments.toml");
 
         let environments = load_environments_toml(&path)
-            .expect("config.toml")
-            .expect("config.toml should exist");
+            .expect("environments.toml")
+            .expect("environments.toml should exist");
 
-        assert_eq!(environments.default_environment.as_deref(), Some("ssh-dev"));
+        assert_eq!(environments.default.as_deref(), Some("ssh-dev"));
         assert_eq!(environments.include_local, Some(false));
         assert_eq!(environments.environments.len(), 2);
         assert_eq!(
@@ -793,10 +864,10 @@ NOVA_LOG = "debug"
                 program: Some("ssh".to_string()),
                 args: Some(vec![
                     "dev".to_string(),
-                    "nova-exec-server --listen stdio".to_string(),
+                    "codex exec-server --listen stdio".to_string(),
                 ]),
                 env: Some(HashMap::from([(
-                    "NOVA_LOG".to_string(),
+                    "NOVA_EXEC_SERVER_LOG".to_string(),
                     "debug".to_string(),
                 )])),
                 cwd: Some(PathBuf::from("/tmp")),
@@ -806,40 +877,40 @@ NOVA_LOG = "debug"
     }
 
     #[test]
-    fn load_environments_toml_ignores_other_sections_but_rejects_entry_unknown_fields() {
+    fn load_environments_toml_rejects_unknown_fields() {
         let config_home = tempdir().expect("tempdir");
-        // 顶层未知键属于其他配置段（sandbox/otel 等），放行
-        let path = config_home.path().join(CONFIG_TOML_FILE);
-        std::fs::write(&path, "sandbox_mode = \"read-only\"\n").expect("write config.toml");
-        assert!(
-            load_environments_toml(&path)
-                .expect("other sections should parse")
-                .is_some()
-        );
-
-        // 条目级未知键拒绝
-        let path = config_home.path().join("config-entry-unknown.toml");
-        std::fs::write(
-            &path,
-            r#"
+        let cases = [
+            ("unknown = true\n", "unknown field `unknown`"),
+            (
+                r#"
 [[environments]]
 id = "devbox"
 url = "ws://127.0.0.1:4512"
 unknown = true
 "#,
-        )
-        .expect("write config.toml");
-        let err = load_environments_toml(&path).expect_err("unknown entry field should fail");
-        assert!(
-            err.to_string().contains("unknown field `unknown`"),
-            "expected `{err}` to contain unknown field"
-        );
+                "unknown field `unknown`",
+            ),
+        ];
+
+        for (index, (contents, expected)) in cases.into_iter().enumerate() {
+            let path = config_home
+                .path()
+                .join(format!("environments-{index}.toml"));
+            std::fs::write(&path, contents).expect("write environments.toml");
+
+            let err = load_environments_toml(&path).expect_err("unknown field should fail");
+
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{err}` to contain `{expected}`"
+            );
+        }
     }
 
     #[test]
     fn toml_provider_rejects_malformed_websocket_url() {
         let err = TomlEnvironmentProvider::new(EnvironmentsToml {
-            default_environment: None,
+            default: None,
             include_local: None,
             environments: vec![EnvironmentToml {
                 id: "devbox".to_string(),
@@ -860,13 +931,13 @@ unknown = true
     async fn environment_provider_from_config_home_uses_present_environments_file() {
         let config_home = tempdir().expect("tempdir");
         std::fs::write(
-            config_home.path().join(CONFIG_TOML_FILE),
+            config_home.path().join(ENVIRONMENTS_TOML_FILE),
             r#"
-default_environment = "none"
+default = "none"
 include_local = false
 "#,
         )
-        .expect("write config.toml");
+        .expect("write environments.toml");
 
         let provider = environment_provider_from_config_home(config_home.path())
             .expect("environment provider");
@@ -875,7 +946,7 @@ include_local = false
         let environment_ids: Vec<_> = snapshot
             .environments
             .into_iter()
-            .map(|(id, _environment)| id)
+            .map(|entry| entry.id)
             .collect();
 
         assert!(!snapshot.include_local);
@@ -894,7 +965,7 @@ include_local = false
         let environment_ids: Vec<_> = snapshot
             .environments
             .into_iter()
-            .map(|(id, _environment)| id)
+            .map(|entry| entry.id)
             .collect();
 
         assert!(snapshot.include_local);

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use nova_exec_server_otel::MetricsClient;
 use nova_exec_server_otel::MetricsConfig;
 use nova_exec_server_protocol_core::config_types::ShellEnvironmentPolicyInherit;
+use nova_exec_server_sandboxing::WrappedSandboxCommand;
 use nova_exec_server_shell_command::shell_detect::ShellType;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use opentelemetry_sdk::metrics::data::AggregatedMetrics;
@@ -93,7 +94,7 @@ async fn snapshot_failure_retries_are_bounded_and_single_flight(
                 "printf x >> \"$HOME/captures\"\nprofile_helper() { printf recovered; }\n",
             )?;
         }
-        let mut prepared = prepare_exec_request_with_telemetry(
+        let (mut prepared, _) = prepare_exec_request_with_telemetry(
             &params,
             params.env.clone(),
             /*runtime_paths*/ None,
@@ -103,7 +104,7 @@ async fn snapshot_failure_retries_are_bounded_and_single_flight(
         )
         .await
         .expect("prepare capture");
-        let mut concurrent = prepare_exec_request_with_telemetry(
+        let (mut concurrent, _) = prepare_exec_request_with_telemetry(
             &params,
             params.env.clone(),
             /*runtime_paths*/ None,
@@ -119,22 +120,25 @@ async fn snapshot_failure_retries_are_bounded_and_single_flight(
         );
         let first = first.expect("capture failure must preserve command fallback");
         let second = second.expect("concurrent request must share the capture attempt");
-        // 对位 codex 39f4277087：文件回放的读端 fd 每次 prepare 独立物化，
-        // 比较前归一化（nova delta：bash 插 --norc，脚本槽位从锚点的 [2] 移到 [3]）
-        for (prepared, reader) in [(&mut prepared, first), (&mut concurrent, second)] {
+        let replay = |prepared: WrappedSandboxCommand, reader: Option<std::fs::File>| {
+            let mut request = prepared.into_command_request().expect("shell command");
             if let Some(reader) = reader {
                 let fd = std::os::fd::AsRawFd::as_raw_fd(&reader);
-                prepared.command[3] =
-                    prepared.command[3].replace(&format!("/dev/fd/{fd}"), "/dev/fd/SNAPSHOT");
+                let snapshot_path = format!("/dev/fd/{fd}");
+                // Nova 的 Bash 回放额外插入 --norc，脚本位置不能沿用上游固定下标。
+                let script = request
+                    .command
+                    .iter_mut()
+                    .find(|arg| arg.contains(&snapshot_path))
+                    .expect("snapshot restore script");
+                *script = script.replace(&snapshot_path, "/dev/fd/SNAPSHOT");
             }
-        }
-        assert_eq!(
-            (&prepared.command, &prepared.env),
-            (&concurrent.command, &concurrent.env)
-        );
+            (request.command, request.env)
+        };
+        let (command, env) = replay(concurrent, second);
 
         // 对位 codex 588f616e8b：两次并发 prepare 各计一次观测（nova 无 prewarm，恒为 2）
-        let outcome = if concurrent.command != params.argv {
+        let outcome = if command != params.argv {
             "used"
         } else {
             "fallback"
@@ -148,13 +152,11 @@ async fn snapshot_failure_retries_are_bounded_and_single_flight(
                 .expect("capture must stay cached during backoff");
             // 对位 codex 588f616e8b：退避期间的额外 prepare 计 fallback
             *expected_commands.entry("fallback".to_string()).or_insert(0) += 1;
-            assert_eq!(
-                (&prepared.command, &prepared.env),
-                (&params.argv, &params.env)
-            );
+            assert_eq!((&command, &env), (&params.argv, &params.env));
         } else {
-            assert_ne!(prepared.command, params.argv);
+            assert_ne!(command, params.argv);
         }
+        assert_eq!(replay(prepared, first), (command, env));
         assert_eq!(
             std::fs::read_to_string(home.path().join("captures"))?,
             "x".repeat(attempt.min(recovery_attempt).min(MAX_SNAPSHOT_ATTEMPTS))

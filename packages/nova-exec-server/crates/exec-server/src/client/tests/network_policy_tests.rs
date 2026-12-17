@@ -289,6 +289,7 @@ async fn policy_requests_use_process_decider_and_cancel_on_unregister() {
             websocket_url,
             connect_timeout: Duration::from_secs(1),
             initialize_timeout: Duration::from_secs(1),
+            http_headers: http::HeaderMap::new(),
         },
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     )
@@ -396,6 +397,7 @@ async fn policy_request_with_forged_process_id_fails_closed() {
             websocket_url,
             connect_timeout: Duration::from_secs(1),
             initialize_timeout: Duration::from_secs(1),
+            http_headers: http::HeaderMap::new(),
         },
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     )
@@ -440,6 +442,7 @@ async fn policy_decisions_reject_forged_process_and_use_trusted_controller_metad
                 websocket_url,
                 connect_timeout: Duration::from_secs(1),
                 initialize_timeout: Duration::from_secs(1),
+                http_headers: http::HeaderMap::new(),
             },
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         )

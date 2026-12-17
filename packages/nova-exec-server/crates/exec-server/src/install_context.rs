@@ -24,6 +24,11 @@ pub(crate) struct PackageLayout {
     #[allow(dead_code)]
     pub(crate) resources_dir: PathBuf,
     pub(crate) path_dir: Option<PathBuf>,
+    /// 安装包发布版本（manifest version 字段）——对位上游 build-info 的
+    /// packaged version；release_version 据此上报，开发构建（无 manifest）
+    /// 回退 "0.0.0"。
+    #[allow(dead_code)]
+    pub(crate) version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +127,7 @@ impl InstallContext {
                 package_dir: package_dir.to_path_buf(),
                 resources_dir,
                 path_dir,
+                version: metadata.version,
             }),
         })
     }
@@ -134,6 +140,13 @@ impl InstallContext {
             return Ok(Vec::new());
         };
         Ok(vec![PathUri::from_host_native_path(path_dir)?])
+    }
+
+    /// 安装包发布版本（manifest version）——无安装布局（开发构建）返回 None。
+    pub(crate) fn package_version(&self) -> Option<&str> {
+        self.package_layout
+            .as_ref()
+            .map(|layout| layout.version.as_str())
     }
 }
 

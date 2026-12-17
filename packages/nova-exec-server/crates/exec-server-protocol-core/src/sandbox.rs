@@ -1,16 +1,11 @@
-//! 对位 codex 622e9e3696 `protocol/src/sandbox.rs`：承载命令的沙箱实现与覆盖选择。
-//!
-//! 与上游的差异：codex 同文件里的 `SandboxType` 在 nova 已居
-//! `nova_exec_server_sandboxing::manager`（既有住所，不随迁）；`effective_windows_sandbox_type`
-//! 未镜像（nova 以 file-system 的 `WindowsSandboxSelection` 承载实现选择）。本文件只补
-//! 本次新增的 `SandboxOverride`。
+//! Identifies the sandbox implementation and overrides selected for a command.
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::config_types::WindowsSandboxLevel;
+
 /// Controller decision that overrides normal sandbox selection for a command.
-/// （对位 codex 622e9e3696：控制面选定的沙箱覆盖决策，仅作观测随行，
-/// 从不作为放宽权限的授权。）
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SandboxOverride {
@@ -26,5 +21,41 @@ pub enum SandboxOverride {
 impl SandboxOverride {
     pub fn is_no_override(&self) -> bool {
         *self == Self::NoOverride
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxType {
+    None,
+    MacosSeatbelt,
+    LinuxSeccomp,
+    WindowsRestrictedToken,
+    WindowsMxc,
+}
+
+impl SandboxType {
+    pub fn as_metric_tag(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::MacosSeatbelt => "seatbelt",
+            Self::LinuxSeccomp => "seccomp",
+            Self::WindowsRestrictedToken => "windows_sandbox",
+            Self::WindowsMxc => "windows_mxc",
+        }
+    }
+}
+
+/// Preserves explicit MXC selection while honoring legacy runtime level updates.
+pub fn effective_windows_sandbox_type(
+    sandbox_type: SandboxType,
+    sandbox_level: WindowsSandboxLevel,
+) -> SandboxType {
+    match (sandbox_type, sandbox_level) {
+        (SandboxType::WindowsMxc, _) => SandboxType::WindowsMxc,
+        (_, WindowsSandboxLevel::Disabled) => SandboxType::None,
+        (_, WindowsSandboxLevel::RestrictedToken | WindowsSandboxLevel::Elevated) => {
+            SandboxType::WindowsRestrictedToken
+        }
     }
 }

@@ -5,9 +5,11 @@ use crate::ExecServerError;
 use crate::ExecServerRuntimePaths;
 use crate::environment_provider::EnvironmentDefault;
 use crate::environment_provider::EnvironmentProviderSnapshot;
+use crate::remote::NoiseRendezvousEnvironmentConfig;
 
 #[derive(Debug)]
 pub(crate) enum PreparedEnvironmentSource {
+    Noise(NoiseRendezvousEnvironmentConfig),
     Snapshot(EnvironmentProviderSnapshot),
 }
 
@@ -16,9 +18,6 @@ pub(crate) enum PreparedEnvironmentSource {
 /// Preparing environments does not start remote connections. Callers can inspect
 /// the default environment to choose config-loading behavior and then build the
 /// manager with the effective outbound HTTP policy.
-///
-/// （对位 codex `environment_bootstrap.rs`——Noise 变体随中继挂账剔除，静态
-/// 端点只有 Snapshot 一路。）
 #[derive(Debug)]
 pub struct PreparedEnvironmentManager {
     pub(crate) source: PreparedEnvironmentSource,
@@ -28,12 +27,13 @@ impl PreparedEnvironmentManager {
     /// Returns whether the discovered default environment is remote.
     pub fn default_environment_is_remote(&self) -> bool {
         match &self.source {
+            PreparedEnvironmentSource::Noise(_) => true,
             PreparedEnvironmentSource::Snapshot(snapshot) => match &snapshot.default {
                 EnvironmentDefault::Disabled => false,
                 EnvironmentDefault::EnvironmentId(default_id) => snapshot
                     .environments
                     .iter()
-                    .any(|(environment_id, _)| environment_id == default_id),
+                    .any(|entry| &entry.id == default_id),
             },
         }
     }
@@ -45,6 +45,13 @@ impl PreparedEnvironmentManager {
         http_client_factory: HttpClientFactory,
     ) -> Result<EnvironmentManager, ExecServerError> {
         match self.source {
+            PreparedEnvironmentSource::Noise(config) => {
+                EnvironmentManager::from_noise_environment_config(
+                    config,
+                    local_runtime_paths,
+                    http_client_factory,
+                )
+            }
             PreparedEnvironmentSource::Snapshot(snapshot) => EnvironmentManager::from_snapshot(
                 snapshot,
                 local_runtime_paths,

@@ -44,12 +44,12 @@ use crate::protocol::INITIALIZED_METHOD;
 use crate::protocol::InitializeResponse;
 use crate::protocol::WireFsGetMetadataParams;
 use crate::protocol::WireFsReadFileParams;
-use base64::engine::general_purpose::STANDARD;
 
+/// Foreign paths retain read restrictions; unrestricted reads stay compatible with old executors.
 #[tokio::test]
 async fn remote_file_system_sends_path_and_sandbox_cwd_uris_without_native_conversion() {
     let (websocket_url, captured_params, server) =
-        record_read_file_params(/*expected_requests*/ 2).await;
+        record_read_file_params(/*expected_requests*/ 4).await;
     let file_system = RemoteFileSystem::new(LazyRemoteExecServerClient::new(
         ExecServerTransportParams::websocket_url(
             websocket_url,
@@ -62,8 +62,6 @@ async fn remote_file_system_sends_path_and_sandbox_cwd_uris_without_native_conve
         PathUri::parse("file://server/share/src/main.rs").expect("valid UNC URI"),
     ];
     let sandbox_cwd = non_native_cwd();
-    // 对位 codex 841b5490b2：策略条目用显式读路径（不再靠 :workspace_roots 符号），
-    // workspace_roots 单独携带。
     let workspace_root = paths[0].parent().expect("workspace root URI");
     let policy = FileSystemSandboxPolicy::restricted(
         paths
@@ -89,15 +87,38 @@ async fn remote_file_system_sends_path_and_sandbox_cwd_uris_without_native_conve
         );
     }
 
+    for permission_profile in [
+        PermissionProfile::read_only(),
+        PermissionProfile::workspace_write(),
+    ] {
+        let read_access = FileSystemSandboxContext::from_permission_profile(
+            permission_profile,
+            sandbox.cwd.clone(),
+        );
+        file_system
+            .read_file(&paths[0], Default::default(), Some(&read_access))
+            .await
+            .expect("unrestricted reads should succeed");
+    }
+
     let captured_params = captured_params.await.expect("captured params");
-    let expected_params = paths
-        .into_iter()
+    let mut expected_params = paths
+        .iter()
+        .cloned()
         .map(|path| FsReadFileParams {
             path,
             follow_symlinks: None,
             sandbox: Some(sandbox.clone()),
         })
         .collect::<Vec<_>>();
+    expected_params.extend(vec![
+        FsReadFileParams {
+            path: paths[0].clone(),
+            follow_symlinks: None,
+            sandbox: None,
+        };
+        2
+    ]);
     assert_eq!(
         captured_params
             .iter()
@@ -105,12 +126,11 @@ async fn remote_file_system_sends_path_and_sandbox_cwd_uris_without_native_conve
             .collect::<Vec<_>>(),
         expected_params
     );
-    // 线上金标：新客户端省略平铺 cwd/workspaceRoots，由 policyContext 承载。
     let policy_context = serde_json::json!({
         "cwd": sandbox.cwd,
         "workspaceRoots": sandbox.workspace_roots,
     });
-    for (_, raw_sandbox) in captured_params {
+    for (_, raw_sandbox) in &captured_params[..2] {
         assert_eq!(
             (
                 raw_sandbox.get("cwd"),
@@ -123,11 +143,73 @@ async fn remote_file_system_sends_path_and_sandbox_cwd_uris_without_native_conve
     server.await.expect("recording server should succeed");
 }
 
-/// The wire policy context always carries the full directories, whatever the policy shape.
-/// （对位 codex 841b5490b2 `remote_file_system_preserves_only_cwd_dependent_policy_directories`
-/// 的终态化：v1.11 起平铺字段删除，policyContext 对所有策略形态统一承载。）
 #[tokio::test]
-async fn remote_file_system_policy_context_always_carries_full_directories() {
+async fn remote_full_disk_reads_preserve_executor_permission_path_validation() {
+    let cases = [
+        ("file:///workspace", "file:///allowed", false),
+        ("file:///workspace", "file:///C:/allowed", true),
+        ("file:///C:/workspace", "file:///C:/allowed", false),
+        ("file:///C:/workspace", "file://server/share/allowed", false),
+        ("file:///C:/workspace", "file:///allowed", true),
+        ("file:///C:/workspace", "file:///C:/allowed%5Csecret", true),
+        ("file:///workspace", "file:///%00/bad/path/YQ", true),
+    ];
+    let (websocket_url, captured_params, server) = record_read_file_params(cases.len()).await;
+    let file_system = RemoteFileSystem::new(LazyRemoteExecServerClient::new(
+        ExecServerTransportParams::websocket_url(
+            websocket_url,
+            DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
+        ),
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    ));
+    let mut expected_params = Vec::new();
+    for (cwd, permission_path, retain_sandbox) in cases {
+        let cwd = PathUri::parse(cwd).expect("executor cwd");
+        let path = cwd.join("readable.txt").expect("executor file");
+        let policy = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
+                },
+                FileSystemAccessMode::Read,
+            ),
+            FileSystemSandboxEntry::new(
+                PathUri::parse(permission_path)
+                    .expect("permission path")
+                    .into(),
+                FileSystemAccessMode::Write,
+            ),
+        ]);
+        let sandbox = FileSystemSandboxContext::from_permission_profile(
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted),
+            // Policy cwd is caller-supplied; only the operation path must be native to succeed.
+            PathUri::parse(permission_path).expect("deliberately mismatched policy cwd"),
+        );
+        file_system
+            .read_file(&path, Default::default(), Some(&sandbox))
+            .await
+            .expect("remote read");
+        expected_params.push(FsReadFileParams {
+            path,
+            follow_symlinks: None,
+            sandbox: retain_sandbox.then_some(sandbox),
+        });
+    }
+    assert_eq!(
+        captured_params
+            .await
+            .expect("captured params")
+            .into_iter()
+            .map(|(params, _)| params)
+            .collect::<Vec<_>>(),
+        expected_params,
+    );
+    server.await.expect("recording server");
+}
+
+/// Nova's v2 wire contract carries policy directories only in `policyContext`.
+#[tokio::test]
+async fn remote_file_system_uses_only_policy_context_for_policy_directories() {
     let cases = [
         (
             "file:///workspace/checkout",
@@ -232,12 +314,9 @@ async fn remote_file_system_policy_context_always_carries_full_directories() {
     server.await.expect("recording server should succeed");
 }
 
-/// Clients that omit the policy cwd fall back to the executor's own cwd; removed dirs still read.
-/// （对位 codex 841b5490b2 `remote_file_system_can_read_after_checkout_removal_with_legacy_helper_launch`
-/// 的终态化：v1.11 起线上只有 policyContext 一种承载——省略策略 cwd 时 executor
-/// 回退自身 cwd 启动 helper，因全部路径绝对仍可工作。）
+/// Older executors can launch with their own cwd while newer executors retain the removed cwd.
 #[tokio::test]
-async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() {
+async fn remote_file_system_can_read_after_checkout_removal_with_legacy_helper_launch() {
     let temp = tempfile::TempDir::new().expect("test directory");
     let checkout = temp.path().join("checkout");
     std::fs::create_dir(&checkout).expect("checkout should exist");
@@ -277,7 +356,6 @@ async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() 
             "cwd": cwd,
             "workspaceRoots": [cwd],
         });
-        // 终态线上形状：平铺 cwd/workspaceRoots 不存在，policyContext 唯一承载。
         assert_eq!(
             (
                 raw_sandbox.get("cwd"),
@@ -286,6 +364,12 @@ async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() 
             ),
             (None, None, Some(&policy_context)),
         );
+        let legacy_cwd = raw_sandbox
+            .get("cwd")
+            .cloned()
+            .map(serde_json::from_value::<PathUri>)
+            .transpose()
+            .expect("legacy sandbox cwd");
         let params = serde_json::from_value::<WireFsReadFileParams>(raw_params)
             .expect("wire read params")
             .try_into_request(|wire| {
@@ -298,9 +382,11 @@ async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() 
             (selected_sandbox.cwd, selected_sandbox.workspace_roots),
             (cwd.clone(), vec![cwd]),
         );
-        // An executor without a policy cwd falls back to its own cwd when spawning the helper;
-        // absolute request paths keep working.
-        let helper_cwd = std::env::current_dir().expect("executor fallback cwd");
+        // An old executor falls back to its own cwd when it spawns the helper for this policy.
+        let helper_cwd = match legacy_cwd {
+            Some(cwd) => cwd.to_abs_path().expect("native legacy cwd").to_path_buf(),
+            None => std::env::current_dir().expect("legacy executor cwd"),
+        };
         #[cfg(unix)]
         let mut command = tokio::process::Command::new("cat");
         #[cfg(windows)]
@@ -314,7 +400,7 @@ async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() 
             .arg(params.path.to_abs_path().expect("native file").as_path())
             .output()
             .await
-            .expect("fallback helper should launch");
+            .expect("legacy helper should launch");
         assert!(
             output.status.success(),
             "{}",
@@ -346,7 +432,7 @@ async fn remote_file_system_can_read_after_checkout_removal_with_cwd_fallback() 
             .expect("remote read"),
         b"allowed"
     );
-    server.await.expect("fallback server should succeed");
+    server.await.expect("legacy server should succeed");
 }
 
 #[tokio::test]
@@ -381,7 +467,7 @@ async fn concurrent_remote_metadata_requests_share_only_in_flight_results() {
     };
     assert_eq!(first.expect("first metadata request"), expected);
     assert_eq!(second.expect("second metadata request"), expected);
-    assert!(file_system.metadata_requests.lock().await.is_empty());
+    assert!(file_system.lock_metadata_requests().is_empty());
 
     let initializing_file_system = std::sync::Arc::clone(&file_system);
     let initializing_path = path.clone();
@@ -403,9 +489,7 @@ async fn concurrent_remote_metadata_requests_share_only_in_flight_results() {
     assert!(futures::poll!(follower.as_mut()).is_pending());
     assert_eq!(
         file_system
-            .metadata_requests
-            .lock()
-            .await
+            .lock_metadata_requests()
             .get(&path)
             .map(std::sync::Arc::strong_count),
         Some(3)
@@ -427,7 +511,7 @@ async fn concurrent_remote_metadata_requests_share_only_in_flight_results() {
             .expect("waiting metadata request should retry the abandoned initializer"),
         refreshed
     );
-    assert!(file_system.metadata_requests.lock().await.is_empty());
+    assert!(file_system.lock_metadata_requests().is_empty());
     assert_eq!(
         captured_params.await.expect("captured metadata requests"),
         vec![
@@ -726,9 +810,8 @@ async fn record_read_file_params(
             let raw_params = request.params.expect("fs/readFile params should exist");
             let raw_sandbox = raw_params
                 .get("sandbox")
-                .expect("fs/readFile sandbox should exist")
-                .clone();
-            // 对位 codex 841b5490b2：录制端也走 Wire 入口解析（与 executor 同路径）
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             let params = serde_json::from_value::<WireFsReadFileParams>(raw_params)
                 .expect("fs/readFile wire params should deserialize")
                 .try_into_request(|wire| {
@@ -817,7 +900,6 @@ async fn record_metadata_params(
                 ));
             } else {
                 assert_eq!(request.method, FS_GET_METADATA_METHOD);
-                // 对位 codex 841b5490b2：录制端走 Wire 入口解析
                 let params = serde_json::from_value::<WireFsGetMetadataParams>(
                     request.params.expect("fs/getMetadata params should exist"),
                 )

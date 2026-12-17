@@ -8,7 +8,7 @@ use crate::environment::LOCAL_ENVIRONMENT_ID;
 use crate::environment::NOVA_EXEC_SERVER_URL_ENV_VAR;
 use crate::environment::REMOTE_ENVIRONMENT_ID;
 
-/// Lists the remote environment transports available to the Nova runtime.
+/// Lists the remote environment transports available to Codex.
 ///
 /// Implementations own a startup snapshot containing both the available
 /// environment transport list in configured order and the default environment
@@ -25,14 +25,22 @@ pub type EnvironmentProviderFuture<'a> =
 
 #[derive(Clone)]
 pub struct EnvironmentProviderSnapshot {
-    pub(crate) environments: Vec<(String, ExecServerTransportParams)>,
+    pub(crate) environments: Vec<EnvironmentProviderEntry>,
     pub default: EnvironmentDefault,
     pub include_local: bool,
 }
 
+/// Keeps each configured environment's requirements with its transport.
+#[derive(Clone, Debug)]
+pub(crate) struct EnvironmentProviderEntry {
+    pub(crate) id: String,
+    pub(crate) transport: ExecServerTransportParams,
+    pub(crate) skills: (),
+}
+
 impl std::fmt::Debug for EnvironmentProviderSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let environment_ids: Vec<_> = self.environments.iter().map(|(id, _)| id).collect();
+        let environment_ids: Vec<_> = self.environments.iter().map(|entry| &entry.id).collect();
         f.debug_struct("EnvironmentProviderSnapshot")
             .field("environments", &environment_ids)
             .field("default", &self.default)
@@ -69,18 +77,19 @@ impl DefaultEnvironmentProvider {
         let (exec_server_url, disabled) = normalize_exec_server_url(self.exec_server_url.clone());
 
         if let Some(exec_server_url) = exec_server_url {
-            environments.push((
-                REMOTE_ENVIRONMENT_ID.to_string(),
-                ExecServerTransportParams::websocket_url(
+            environments.push(EnvironmentProviderEntry {
+                id: REMOTE_ENVIRONMENT_ID.to_string(),
+                transport: ExecServerTransportParams::websocket_url(
                     exec_server_url,
                     DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT,
                 ),
-            ));
+                skills: (),
+            });
         }
 
         let has_remote = environments
             .iter()
-            .any(|(id, _environment)| id == REMOTE_ENVIRONMENT_ID);
+            .any(|entry| entry.id == REMOTE_ENVIRONMENT_ID);
         let include_local = !disabled && !has_remote;
         let default = if disabled {
             EnvironmentDefault::Disabled
@@ -129,7 +138,10 @@ mod tests {
             default,
             include_local,
         } = snapshot;
-        let environments: HashMap<_, _> = environments.into_iter().collect();
+        let environments: HashMap<_, _> = environments
+            .into_iter()
+            .map(|entry| (entry.id, entry.transport))
+            .collect();
 
         assert!(include_local);
         assert!(!environments.contains_key(LOCAL_ENVIRONMENT_ID));
@@ -149,7 +161,10 @@ mod tests {
             default,
             include_local,
         } = snapshot;
-        let environments: HashMap<_, _> = environments.into_iter().collect();
+        let environments: HashMap<_, _> = environments
+            .into_iter()
+            .map(|entry| (entry.id, entry.transport))
+            .collect();
 
         assert!(include_local);
         assert!(!environments.contains_key(LOCAL_ENVIRONMENT_ID));
@@ -169,7 +184,10 @@ mod tests {
             default,
             include_local,
         } = snapshot;
-        let environments: HashMap<_, _> = environments.into_iter().collect();
+        let environments: HashMap<_, _> = environments
+            .into_iter()
+            .map(|entry| (entry.id, entry.transport))
+            .collect();
 
         assert!(!include_local);
         assert!(!environments.contains_key(LOCAL_ENVIRONMENT_ID));
@@ -186,7 +204,10 @@ mod tests {
             default,
             include_local,
         } = snapshot;
-        let environments: HashMap<_, _> = environments.into_iter().collect();
+        let environments: HashMap<_, _> = environments
+            .into_iter()
+            .map(|entry| (entry.id, entry.transport))
+            .collect();
 
         assert!(!include_local);
         assert!(!environments.contains_key(LOCAL_ENVIRONMENT_ID));

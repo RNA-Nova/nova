@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use http::HeaderMap;
 use nova_exec_server_http_client::HttpClientFactory;
+use tokio::sync::watch;
 
 use crate::ExecServerError;
 use crate::HttpRequestParams;
@@ -35,8 +37,15 @@ pub struct RemoteExecServerConnectArgs {
     pub http_client_factory: HttpClientFactory,
 }
 
-/// Registry 签发的一次物理 Noise 连接材料；URL 与授权只供一次建连使用。
+/// Registry-authorized material for one Noise rendezvous connection attempt.
+///
+/// Treat this as an atomic, single-use bundle. The URL authorization, executor
+/// registration, pinned executor key, and harness-key authorization describe one
+/// physical connection attempt and must not be mixed with values from another
+/// registry response.
 pub struct NoiseRendezvousConnectBundle {
+    /// Admission headers for the authorized WebSocket destination. Never log them.
+    pub http_headers: HeaderMap,
     pub websocket_url: String,
     pub environment_id: String,
     pub executor_registration_id: String,
@@ -44,6 +53,11 @@ pub struct NoiseRendezvousConnectBundle {
     pub harness_key_authorization: String,
 }
 
+/// Connection arguments for an authenticated Noise rendezvous exec-server.
+///
+/// `harness_identity` identifies the logical harness endpoint and may be reused
+/// across reconnects. In contrast, callers must supply a fresh
+/// [`NoiseRendezvousConnectBundle`] for each physical connection attempt.
 pub struct NoiseRendezvousConnectArgs {
     pub bundle: NoiseRendezvousConnectBundle,
     pub harness_identity: NoiseChannelIdentity,
@@ -54,8 +68,9 @@ pub struct NoiseRendezvousConnectArgs {
     pub http_client_factory: HttpClientFactory,
 }
 
-/// 每次物理重连都现取新的 Registry 授权，不缓存一次性 URL。
+/// Supplies fresh registry-authorized material for Noise rendezvous connections.
 pub trait NoiseRendezvousConnectProvider: Send + Sync {
+    /// Fetch a bundle authorizing this harness key for one physical connection.
     fn connect_bundle(
         &self,
         harness_public_key: NoiseChannelPublicKey,
@@ -80,13 +95,23 @@ pub struct StdioExecServerCommand {
     pub cwd: Option<PathBuf>,
 }
 
+pub(crate) type DeferredEnvironmentReadiness = watch::Receiver<Option<Result<(), String>>>;
+
+#[derive(Clone)]
+pub(crate) struct Deferred<T> {
+    pub readiness: DeferredEnvironmentReadiness,
+    pub transport: T,
+}
+
 /// Parameters used to connect to a remote exec-server environment.
 #[derive(Clone)]
 pub enum ExecServerTransportParams {
+    Deferred(Box<Deferred<ExecServerTransportParams>>),
     WebSocketUrl {
         websocket_url: String,
         connect_timeout: Duration,
         initialize_timeout: Duration,
+        http_headers: HeaderMap,
     },
     NoiseRendezvous {
         provider: Arc<dyn NoiseRendezvousConnectProvider>,
@@ -102,15 +127,21 @@ pub enum ExecServerTransportParams {
 impl std::fmt::Debug for ExecServerTransportParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Deferred(deferred) => f
+                .debug_struct("Deferred")
+                .field("transport", &deferred.transport)
+                .finish_non_exhaustive(),
             Self::WebSocketUrl {
                 websocket_url,
                 connect_timeout,
                 initialize_timeout,
+                ..
             } => f
                 .debug_struct("WebSocketUrl")
                 .field("websocket_url", websocket_url)
                 .field("connect_timeout", connect_timeout)
                 .field("initialize_timeout", initialize_timeout)
+                .field("http_headers", &"<redacted>")
                 .finish(),
             Self::NoiseRendezvous { .. } => {
                 f.debug_struct("NoiseRendezvous").finish_non_exhaustive()
@@ -133,6 +164,7 @@ impl ExecServerTransportParams {
             websocket_url,
             connect_timeout,
             initialize_timeout: DEFAULT_REMOTE_EXEC_SERVER_INITIALIZE_TIMEOUT,
+            http_headers: HeaderMap::new(),
         }
     }
 }
